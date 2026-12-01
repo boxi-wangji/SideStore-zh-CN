@@ -319,7 +319,10 @@ def patch_app_model(lc_root: Path) -> None:
         let bundleName = appInfo.relativeBundlePath ?? ""
         let bundleId = appInfo.bundleIdentifier() ?? ""
         let folderNames = Set(ownedDataFolderNames())
-        let stores = [UserDefaults.standard, LCUtils.appGroupUserDefault, UserDefaults.lcShared()]
+        var stores = [UserDefaults.standard, LCUtils.appGroupUserDefault]
+        if let sharedDefaults = UserDefaults.lcShared() {
+            stores.append(sharedDefaults)
+        }
         for store in stores {
             let selected = store.string(forKey: "selected") ?? ""
             if (!bundleName.isEmpty && selected == bundleName) || (!bundleId.isEmpty && selected == bundleId) {
