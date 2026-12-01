@@ -3,7 +3,9 @@
 1. Auto-Convert New Apps to Shared App (default ON, persisted in LCUtils.appGroupUserDefault)
 2. One-click "Convert All Private Apps to Shared" action in Settings -> Multiple LiveContainers
 3. Shared atomic conversion helper LCAppModel.convertToSharedApp(sharedModel:) protecting built-in SideStore
-4. 100% Simplified Chinese (zh-Hans) localization coverage in Resources/Localizable.xcstrings
+4. Delete private and shared apps from the primary LiveContainer long-press menu and Settings
+5. Overwrite-upgrade an already installed bundle id while keeping user data and shared state
+6. 100% Simplified Chinese (zh-Hans) localization coverage in Resources/Localizable.xcstrings
 """
 
 from __future__ import annotations
@@ -106,6 +108,22 @@ def patch_app_model(lc_root: Path) -> None:
         try LCPath.ensureAppGroupPaths()
 
         let destBundleURL = LCPath.lcGroupBundlePath.appendingPathComponent(relativeBundlePath)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destBundleURL.path) {
+            let sourceURL = URL(fileURLWithPath: bundlePath).standardizedFileURL
+            if sourceURL.path == destBundleURL.standardizedFileURL.path {
+                appInfo.isShared = true
+                uiIsShared = true
+                return
+            }
+            let ownedByOther = (sharedModel.apps + sharedModel.hiddenApps).contains { other in
+                other !== self && other.appInfo.bundlePath() == destBundleURL.path
+            }
+            if ownedByOther {
+                throw "lc.appUpgrade.destExists".loc
+            }
+            try fm.removeItem(at: destBundleURL)
+        }
         var moves: [(URL, URL)] = []
         moves.append((
             URL(fileURLWithPath: bundlePath),
@@ -115,10 +133,23 @@ def patch_app_model(lc_root: Path) -> None:
             if container.storageBookMark != nil {
                 continue
             }
-            moves.append((
-                LCPath.dataPath.appendingPathComponent(container.folderName),
-                LCPath.lcGroupDataPath.appendingPathComponent(container.folderName)
-            ))
+            let sourceData = LCPath.dataPath.appendingPathComponent(container.folderName)
+            let destData = LCPath.lcGroupDataPath.appendingPathComponent(container.folderName)
+            if fm.fileExists(atPath: destData.path) && fm.fileExists(atPath: sourceData.path) {
+                let ownedByOther = (sharedModel.apps + sharedModel.hiddenApps).contains { other in
+                    if other === self {
+                        return false
+                    }
+                    if other.appInfo.dataUUID == container.folderName {
+                        return true
+                    }
+                    return other.appInfo.containers.contains { $0.folderName == container.folderName }
+                }
+                if !ownedByOther {
+                    try fm.removeItem(at: destData)
+                }
+            }
+            moves.append((sourceData, destData))
         }
         if let tweakFolder = appInfo.tweakFolder, tweakFolder.count > 0 {
             moves.append((
@@ -146,8 +177,397 @@ def patch_app_model(lc_root: Path) -> None:
         uiIsShared = true
     }
 
+    enum DeletionChoice {
+        case cancel
+        case keepData
+        case removeData
+    }
+
+    var hasCreatedDataFolder: Bool {
+        if uiSelectedContainer != nil {
+            return true
+        }
+        let fm = FileManager.default
+        for name in ownedDataFolderNames() {
+            if fm.fileExists(atPath: LCPath.dataPath.appendingPathComponent(name).path) {
+                return true
+            }
+            if fm.fileExists(atPath: LCPath.lcGroupDataPath.appendingPathComponent(name).path) {
+                return true
+            }
+        }
+        return false
+    }
+
+    func ownedDataFolderNames() -> [String] {
+        var names: [String] = []
+        if let uuid = appInfo.dataUUID, !uuid.isEmpty {
+            names.append(uuid)
+        }
+        for container in appInfo.containers {
+            if container.storageBookMark != nil || container.folderName.isEmpty {
+                continue
+            }
+            if !names.contains(container.folderName) {
+                names.append(container.folderName)
+            }
+        }
+        return names
+    }
+
+    func deleteInstalledApp(sharedModel: SharedModel, removeUserData: Bool) throws {
+        guard !isBuiltInSideStore else {
+            throw "lc.settings.multiLC.cannotConvertBuiltinSideStore".loc
+        }
+        guard sharedModel.multiLCStatus != 2 else {
+            throw "lc.appList.manageInPrimaryTip".loc
+        }
+        guard !isAppRunning else {
+            throw "lc.container.inUse".loc
+        }
+        if #available(iOS 16.0, *) {
+            for name in ownedDataFolderNames() {
+                if MultitaskManager.isUsing(container: name) {
+                    throw "lc.container.inUse".loc
+                }
+            }
+        }
+        for container in appInfo.containers {
+            if container.storageBookMark != nil || container.folderName.isEmpty {
+                continue
+            }
+            if let runningLC = LCSharedUtils.getContainerUsingLCScheme(withFolderName: container.folderName) {
+                throw String.localizedStringWithFormat("lc.appSettings.appOpenInOtherLc %@ %@".loc, runningLC, runningLC)
+            }
+        }
+
+        guard let bundlePath = appInfo.bundlePath(), !bundlePath.isEmpty else {
+            throw "lc.appList.appInfoInitError".loc
+        }
+        let bundleURL = URL(fileURLWithPath: bundlePath)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: bundleURL.path) {
+            try fm.removeItem(at: bundleURL)
+        }
+
+        var dataError: Error?
+        if removeUserData {
+            do {
+                try removeOwnedDataFolders(sharedModel: sharedModel)
+            } catch {
+                dataError = error
+            }
+        }
+        clearDeletedAppDefaults()
+        removeGuestURLSchemes()
+
+        let applyListRemoval = {
+            sharedModel.apps.removeAll { $0 === self }
+            sharedModel.hiddenApps.removeAll { $0 === self }
+        }
+        if Thread.isMainThread {
+            applyListRemoval()
+        } else {
+            DispatchQueue.main.sync(execute: applyListRemoval)
+        }
+        NSLog("[LC] Delete app removed bundle \\(bundleURL.lastPathComponent) wipeData=\\(removeUserData)")
+        if let dataError {
+            throw dataError
+        }
+    }
+
+    private func removeOwnedDataFolders(sharedModel: SharedModel) throws {
+        let fm = FileManager.default
+        var protected = Set<String>()
+        for other in (sharedModel.apps + sharedModel.hiddenApps) where other !== self {
+            if let uuid = other.appInfo.dataUUID, !uuid.isEmpty {
+                protected.insert(uuid)
+            }
+            for container in other.appInfo.containers where !container.folderName.isEmpty {
+                protected.insert(container.folderName)
+            }
+        }
+
+        for container in appInfo.containers {
+            if container.storageBookMark != nil || container.folderName.isEmpty || protected.contains(container.folderName) {
+                continue
+            }
+            let base = container.isShared ? LCPath.lcGroupDataPath : LCPath.dataPath
+            let url = base.appendingPathComponent(container.folderName)
+            if fm.fileExists(atPath: url.path) {
+                try fm.removeItem(at: url)
+            }
+            sharedModel.appDataFolderNames.removeAll { $0 == container.folderName }
+            LCUtils.removeAppKeychain(dataUUID: container.folderName)
+        }
+
+        if let uuid = appInfo.dataUUID, !uuid.isEmpty, !protected.contains(uuid) {
+            let primary = (appInfo.isShared || uiIsShared) ? LCPath.lcGroupDataPath : LCPath.dataPath
+            let secondary = (appInfo.isShared || uiIsShared) ? LCPath.dataPath : LCPath.lcGroupDataPath
+            for base in [primary, secondary] {
+                let url = base.appendingPathComponent(uuid)
+                if fm.fileExists(atPath: url.path) {
+                    try fm.removeItem(at: url)
+                }
+            }
+            sharedModel.appDataFolderNames.removeAll { $0 == uuid }
+            LCUtils.removeAppKeychain(dataUUID: uuid)
+        }
+    }
+
+    private func clearDeletedAppDefaults() {
+        let bundleName = appInfo.relativeBundlePath ?? ""
+        let bundleId = appInfo.bundleIdentifier() ?? ""
+        let folderNames = Set(ownedDataFolderNames())
+        let stores = [UserDefaults.standard, LCUtils.appGroupUserDefault, UserDefaults.lcShared()]
+        for store in stores {
+            let selected = store.string(forKey: "selected") ?? ""
+            if (!bundleName.isEmpty && selected == bundleName) || (!bundleId.isEmpty && selected == bundleId) {
+                store.removeObject(forKey: "selected")
+                store.removeObject(forKey: "launchAppUrlScheme")
+            }
+            if let container = store.string(forKey: "selectedContainer"), folderNames.contains(container) {
+                store.removeObject(forKey: "selectedContainer")
+            }
+            let launchBundle = store.string(forKey: "LCLaunchExtensionBundleID") ?? ""
+            if (!bundleName.isEmpty && launchBundle == bundleName) || (!bundleId.isEmpty && launchBundle == bundleId) {
+                store.removeObject(forKey: "LCLaunchExtensionScheme")
+                store.removeObject(forKey: "LCLaunchExtensionBundleID")
+                store.removeObject(forKey: "LCLaunchExtensionContainerName")
+                store.removeObject(forKey: "LCLaunchExtensionLaunchURL")
+                store.removeObject(forKey: "LCLaunchExtensionLaunchDate")
+            }
+        }
+    }
+
+    private func removeGuestURLSchemes() {
+        guard let schemes = appInfo.urlSchemes() as? [Any], !schemes.isEmpty else {
+            return
+        }
+        UserDefaults.lcShared().mutableArrayValue(forKey: "LCGuestURLSchemes").removeObjects(in: schemes)
+    }
+
     static func copy(fromApp: LCAppModel, toAppInfo: LCAppInfo) {"""
 
+    patch_file(path, [(target, replacement)])
+
+
+def patch_install_overwrite(lc_root: Path) -> None:
+    path = lc_root / "LiveContainerSwiftUI/Views/AppList/LCAppListView.swift"
+    target = """        var appRelativePath = "\\(newAppInfo.bundleIdentifier()!.sanitizeNonACSII()).app"
+        var outputFolder = LCPath.bundlePath.appendingPathComponent(appRelativePath)
+        var appToReplace : LCAppModel? = nil
+        // Folder exist! show alert for user to choose which bundle to replace
+        var sameBundleIdApp = sharedModel.apps.filter { app in
+            return app.appInfo.bundleIdentifier()! == newAppInfo.bundleIdentifier()
+        }
+        if sameBundleIdApp.count == 0 {
+            sameBundleIdApp = sharedModel.hiddenApps.filter { app in
+                return app.appInfo.bundleIdentifier()! == newAppInfo.bundleIdentifier()
+            }
+            
+            // we found a hidden app, we need to authenticate before proceeding
+            if sameBundleIdApp.count > 0 && !sharedModel.isHiddenAppUnlocked {
+                do {
+                    if !(try await LCUtils.authenticateUser()) {
+                        self.installprogressVisible = false
+                        return
+                    }
+                } catch {
+                    errorInfo = error.localizedDescription
+                    errorShow = true
+                    self.installprogressVisible = false
+                    return
+                }
+            }
+            
+        }
+        
+        if fm.fileExists(atPath: outputFolder.path) || sameBundleIdApp.count > 0 {
+            appRelativePath = "\\(newAppInfo.bundleIdentifier()!)_\\(Int(CFAbsoluteTimeGetCurrent())).app"
+            
+            self.installOptions = [AppReplaceOption(isReplace: false, nameOfFolderToInstall: appRelativePath)]
+            
+            for app in sameBundleIdApp {
+                self.installOptions.append(AppReplaceOption(isReplace: true, nameOfFolderToInstall: app.appInfo.relativeBundlePath, appToReplace: app))
+            }
+
+            guard let installOptionChosen = await installReplaceAlert.open() else {
+                // user cancelled
+                self.installprogressVisible = false
+                try fm.removeItem(at: payloadPath)
+                return
+            }
+            
+            if let appToReplace = installOptionChosen.appToReplace, appToReplace.uiIsShared {
+                outputFolder = LCPath.lcGroupBundlePath.appendingPathComponent(installOptionChosen.nameOfFolderToInstall)
+            } else {
+                outputFolder = LCPath.bundlePath.appendingPathComponent(installOptionChosen.nameOfFolderToInstall)
+            }
+            appRelativePath = installOptionChosen.nameOfFolderToInstall
+            appToReplace = installOptionChosen.appToReplace
+            if installOptionChosen.isReplace {
+                try fm.removeItem(at: outputFolder)
+            }
+        }"""
+
+    replacement = """        var appRelativePath = "\\(newAppInfo.bundleIdentifier()!.sanitizeNonACSII()).app"
+        var outputFolder = LCPath.bundlePath.appendingPathComponent(appRelativePath)
+        var appToReplace : LCAppModel? = nil
+        var upgradeFinalURL: URL? = nil
+        var upgradeStagingURL: URL? = nil
+        let newBundleId = newAppInfo.bundleIdentifier() ?? ""
+
+        func bundleIdentifiers(at folder: URL) -> Set<String> {
+            var ids = Set<String>()
+            if let info = NSDictionary(contentsOf: folder.appendingPathComponent("Info.plist")) as? [String: Any] {
+                if let id = info["CFBundleIdentifier"] as? String, !id.isEmpty {
+                    ids.insert(id)
+                }
+                if let id = info["LCBundleIdentifier"] as? String, !id.isEmpty {
+                    ids.insert(id)
+                }
+            }
+            if let info = NSDictionary(contentsOf: folder.appendingPathComponent("LCAppInfo.plist")) as? [String: Any] {
+                if let id = info["LCOrignalBundleIdentifier"] as? String, !id.isEmpty {
+                    ids.insert(id)
+                }
+            }
+            return ids
+        }
+
+        let memoryHits = (sharedModel.apps + sharedModel.hiddenApps).filter { app in
+            if app.isBuiltInSideStore {
+                return false
+            }
+            let id = app.appInfo.bundleIdentifier() ?? ""
+            return !newBundleId.isEmpty && id == newBundleId
+        }
+        var matchedModel = memoryHits.first(where: { $0.uiIsShared || $0.appInfo.isShared }) ?? memoryHits.first
+        var matchedShared = false
+        var matchedRelative = appRelativePath
+        var matchedFolder: URL? = nil
+        if let model = matchedModel {
+            matchedShared = model.uiIsShared || model.appInfo.isShared
+            matchedRelative = model.appInfo.relativeBundlePath ?? appRelativePath
+            let base = matchedShared ? LCPath.lcGroupBundlePath : LCPath.bundlePath
+            matchedFolder = base.appendingPathComponent(matchedRelative)
+        } else if !newBundleId.isEmpty {
+            let roots: [(URL, Bool)] = [(LCPath.lcGroupBundlePath, true), (LCPath.bundlePath, false)]
+            scanRoots: for (base, shared) in roots {
+                guard let names = try? fm.contentsOfDirectory(atPath: base.path) else {
+                    continue
+                }
+                for name in names where name.hasSuffix(".app") {
+                    let folder = base.appendingPathComponent(name)
+                    if bundleIdentifiers(at: folder).contains(newBundleId) {
+                        matchedShared = shared
+                        matchedRelative = name
+                        matchedFolder = folder
+                        break scanRoots
+                    }
+                }
+            }
+        }
+
+        let needsHiddenAuth: Bool = {
+            if let model = matchedModel {
+                return model.uiIsHidden || model.appInfo.isHidden
+            }
+            if let folder = matchedFolder,
+               let info = NSDictionary(contentsOf: folder.appendingPathComponent("LCAppInfo.plist")) as? [String: Any],
+               (info["isHidden"] as? Bool) == true {
+                return true
+            }
+            return false
+        }()
+        if needsHiddenAuth && !sharedModel.isHiddenAppUnlocked {
+            do {
+                if !(try await LCUtils.authenticateUser()) {
+                    self.installprogressVisible = false
+                    try? fm.removeItem(at: payloadPath)
+                    return
+                }
+            } catch {
+                errorInfo = error.localizedDescription
+                errorShow = true
+                self.installprogressVisible = false
+                try? fm.removeItem(at: payloadPath)
+                return
+            }
+        }
+
+        if matchedModel != nil || matchedFolder != nil {
+            var oldName = matchedModel?.displayName ?? (newAppInfo.displayName() ?? newBundleId)
+            var oldVersion = matchedModel?.version ?? "Unknown"
+            if matchedModel == nil, let folder = matchedFolder,
+               let info = NSDictionary(contentsOf: folder.appendingPathComponent("Info.plist")) as? [String: Any] {
+                if let name = info["CFBundleDisplayName"] as? String, !name.isEmpty {
+                    oldName = name
+                } else if let name = info["CFBundleName"] as? String, !name.isEmpty {
+                    oldName = name
+                }
+                oldVersion = (info["CFBundleShortVersionString"] as? String)
+                    ?? (info["CFBundleVersion"] as? String)
+                    ?? "Unknown"
+            }
+            let newVersion = newAppInfo.version() ?? "Unknown"
+            let title = String.localizedStringWithFormat("lc.appUpgrade.detectedTitle %@".loc, oldName)
+            let message = String.localizedStringWithFormat("lc.appUpgrade.message %@ %@".loc, oldVersion, newVersion)
+            let confirmed: Bool = await withUnsafeContinuation { continuation in
+                DispatchQueue.main.async {
+                    let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+                    let window = scenes.flatMap(\\.windows).first { $0.isKeyWindow } ?? scenes.first?.windows.first
+                    var presenter = window?.rootViewController
+                    while let presented = presenter?.presentedViewController {
+                        presenter = presented
+                    }
+                    guard let presenter else {
+                        continuation.resume(returning: false)
+                        return
+                    }
+                    var resumed = false
+                    let finish: (Bool) -> Void = { value in
+                        if resumed {
+                            return
+                        }
+                        resumed = true
+                        continuation.resume(returning: value)
+                    }
+                    let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+                    alert.addAction(UIAlertAction(title: "lc.appUpgrade.overwrite".loc, style: .default) { _ in
+                        finish(true)
+                    })
+                    alert.addAction(UIAlertAction(title: "lc.common.cancel".loc, style: .cancel) { _ in
+                        finish(false)
+                    })
+                    presenter.present(alert, animated: true)
+                }
+            }
+            guard confirmed else {
+                self.installprogressVisible = false
+                try? fm.removeItem(at: payloadPath)
+                return
+            }
+            if matchedModel == nil, let folder = matchedFolder,
+               let existingInfo = LCAppInfo(bundlePath: folder.path) {
+                existingInfo.relativeBundlePath = matchedRelative
+                existingInfo.isShared = matchedShared
+                matchedModel = LCAppModel(appInfo: existingInfo, delegate: self)
+            }
+            appToReplace = matchedModel
+            appRelativePath = matchedRelative
+            let finalParent = matchedShared ? LCPath.lcGroupBundlePath : LCPath.bundlePath
+            try fm.createDirectory(at: finalParent, withIntermediateDirectories: true)
+            upgradeFinalURL = finalParent.appendingPathComponent(matchedRelative)
+            let stageRoot = fm.temporaryDirectory.appendingPathComponent("LCUpgrade-\\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: stageRoot, withIntermediateDirectories: true)
+            outputFolder = stageRoot.appendingPathComponent(matchedRelative)
+            upgradeStagingURL = outputFolder
+        } else if fm.fileExists(atPath: outputFolder.path) {
+            appRelativePath = "\\(newBundleId)_\\(Int(CFAbsoluteTimeGetCurrent())).app"
+            outputFolder = LCPath.bundlePath.appendingPathComponent(appRelativePath)
+        }"""
     patch_file(path, [(target, replacement)])
 
 
@@ -179,9 +599,54 @@ def patch_app_list_view(lc_root: Path) -> None:
             self.installprogressVisible = false
         }"""
 
-    replacement = """        await MainActor.run {
+    replacement = """        if let finalURL = upgradeFinalURL, let stagingURL = upgradeStagingURL {
+            do {
+                let backupURL = finalURL.appendingPathExtension("lc-backup")
+                if fm.fileExists(atPath: backupURL.path) {
+                    try fm.removeItem(at: backupURL)
+                }
+                if fm.fileExists(atPath: finalURL.path) {
+                    try fm.moveItem(at: finalURL, to: backupURL)
+                }
+                do {
+                    try fm.moveItem(at: stagingURL, to: finalURL)
+                    try? fm.removeItem(at: backupURL)
+                    try? fm.removeItem(at: stagingURL.deletingLastPathComponent())
+                } catch {
+                    if fm.fileExists(atPath: backupURL.path) && !fm.fileExists(atPath: finalURL.path) {
+                        try? fm.moveItem(at: backupURL, to: finalURL)
+                    }
+                    throw error
+                }
+                finalNewApp.setBundlePath(finalURL.path)
+                finalNewApp.relativeBundlePath = finalURL.lastPathComponent
+                finalNewApp.save()
+                NSLog("[LC] Overwrite upgrade \\(finalURL.lastPathComponent)")
+            } catch {
+                try? fm.removeItem(at: stagingURL)
+                try? fm.removeItem(at: stagingURL.deletingLastPathComponent())
+                self.errorInfo = String.localizedStringWithFormat("lc.appUpgrade.failed %@".loc, error.localizedDescription)
+                self.errorShow = true
+                self.installprogressVisible = false
+                return
+            }
+        }
+
+        await MainActor.run {
             if let appToReplace {
                 let newAppModel = LCAppModel(appInfo: finalNewApp, delegate: self)
+                let alreadyShared = appToReplace.uiIsShared || appToReplace.appInfo.isShared || newAppModel.uiIsShared || newAppModel.appInfo.isShared
+                if !alreadyShared,
+                   sharedModel.multiLCStatus != 2,
+                   LCUtils.isAutoConvertToSharedAppEnabled,
+                   LCUtils.canUseSharedApps,
+                   !newAppModel.isBuiltInSideStore {
+                    do {
+                        try newAppModel.convertToSharedApp(sharedModel: sharedModel)
+                    } catch {
+                        NSLog("[LC] Auto-convert to shared app failed for \\(finalNewApp.relativeBundlePath ?? "unknown"), keeping as private app: \\(error.localizedDescription)")
+                    }
+                }
                 
                 if appToReplace.uiIsHidden {
                     sharedModel.hiddenApps.removeAll { $0 == appToReplace }
@@ -281,6 +746,265 @@ def patch_app_settings_view(lc_root: Path) -> None:
             errorShow = true
         }"""
 
+    target_delete_section = """            } header: {
+                Text("lc.common.statistics")
+            }
+
+        }
+        .navigationTitle(appInfo.displayName())"""
+    replacement_delete_section = """            } header: {
+                Text("lc.common.statistics")
+            }
+
+            if sharedModel.multiLCStatus != 2 && !model.isBuiltInSideStore {
+                Section {
+                    Button(role: .destructive) {
+                        Task { await confirmAndDeleteCurrentApp() }
+                    } label: {
+                        Label("lc.appDelete.deleteApp".loc, systemImage: "trash")
+                    }
+                    .disabled(model.isAppRunning)
+                }
+            }
+
+        }
+        .navigationTitle(appInfo.displayName())"""
+
+    target_delete_func = """    func createFolder() async {"""
+    replacement_delete_func = """    func confirmAndDeleteCurrentApp() async {
+        guard sharedModel.multiLCStatus != 2 else {
+            errorInfo = "lc.appList.manageInPrimaryTip".loc
+            errorShow = true
+            return
+        }
+        guard let presenter = LCAppDeletionPresenter.topViewController() else {
+            errorInfo = String.localizedStringWithFormat("lc.appDelete.failed %@".loc, "lc.appList.appInfoInitError".loc)
+            errorShow = true
+            return
+        }
+        let choice = await presenter.presentAppDeletionChoice(app: model)
+        let removeUserData: Bool
+        switch choice {
+        case .cancel:
+            return
+        case .keepData:
+            removeUserData = false
+        case .removeData:
+            removeUserData = true
+        }
+        do {
+            try model.deleteInstalledApp(sharedModel: sharedModel, removeUserData: removeUserData)
+            model.delegate?.closeNavigationView()
+        } catch {
+            let message = String.localizedStringWithFormat("lc.appDelete.failed %@".loc, error.localizedDescription)
+            NSLog("[LC] Delete app failed: \\(message)")
+            errorInfo = message
+            errorShow = true
+        }
+    }
+
+    func createFolder() async {"""
+
+    patch_file(
+        path,
+        [
+            (target, replacement),
+            (target_delete_section, replacement_delete_section),
+            (target_delete_func, replacement_delete_func),
+        ],
+    )
+
+
+def patch_app_banner(lc_root: Path) -> None:
+    path = lc_root / "LiveContainerSwiftUI/Views/AppList/LCAppBanner/LCAppBannerViewController.swift"
+    target_menu = """        if !model.uiIsShared {
+            sectionChildren.append(UIAction(
+                title: "lc.appBanner.uninstall".loc,
+                image: UIImage(systemName: "trash"),
+                attributes: .destructive
+            ) { [weak self] _ in
+                Task { [weak self] in
+                    await self?.uninstall()
+                }
+            })
+        }
+
+        menuChildren.append(UIMenu(
+            title: appInfo.relativeBundlePath ?? "",
+            options: .displayInline,
+            children: sectionChildren
+        ))
+        return UIMenu(title: "", children: menuChildren)
+    }"""
+    replacement_menu = """        menuChildren.append(UIMenu(
+            title: appInfo.relativeBundlePath ?? "",
+            options: .displayInline,
+            children: sectionChildren
+        ))
+        if DataManager.shared.model.multiLCStatus != 2 && !model.isBuiltInSideStore {
+            let deleteAction = UIAction(
+                title: "lc.appDelete.deleteApp".loc,
+                image: UIImage(systemName: "trash"),
+                attributes: .destructive
+            ) { [weak self] _ in
+                Task { [weak self] in
+                    await self?.uninstall()
+                }
+            }
+            menuChildren.append(UIMenu(title: "", options: .displayInline, children: [deleteAction]))
+        }
+        return UIMenu(title: "", children: menuChildren)
+    }"""
+
+    target_uninstall = """    private func uninstall() async {
+        let appInfo = configuration.model.appInfo
+        let displayName = appInfo.displayName() ?? configuration.model.displayName
+        let shouldUninstall = await presentConfirmation(
+            title: "lc.appBanner.confirmUninstallTitle".loc,
+            message: "lc.appBanner.confirmUninstallMsg %@".localizeWithFormat(displayName),
+            confirmTitle: "lc.appBanner.uninstall".loc,
+            cancelTitle: "lc.common.cancel".loc
+        )
+        guard shouldUninstall == true else {
+            return
+        }
+
+        var shouldRemoveAppFolders = false
+        let containers = appInfo.containers
+        if !containers.isEmpty {
+            shouldRemoveAppFolders = await presentConfirmation(
+                title: "lc.appBanner.deleteDataTitle".loc,
+                message: "lc.appBanner.deleteDataMsg %@".localizeWithFormat(displayName),
+                confirmTitle: "lc.common.delete".loc,
+                cancelTitle: "lc.common.no".loc
+            ) == true
+        }
+
+        do {
+            guard let bundlePath = appInfo.bundlePath() else {
+                throw CocoaError(.fileNoSuchFile)
+            }
+
+            let fileManager = FileManager.default
+            try fileManager.removeItem(atPath: bundlePath)
+            delegate.removeApp(app: configuration.model)
+
+            if shouldRemoveAppFolders {
+                for container in containers {
+                    let dataUUID = container.folderName
+                    try fileManager.removeItem(at: LCPath.dataPath.appendingPathComponent(dataUUID))
+                    LCUtils.removeAppKeychain(dataUUID: dataUUID)
+                    DataManager.shared.model.appDataFolderNames.removeAll { $0 == dataUUID }
+                }
+            }
+        } catch {
+            showError(error.localizedDescription)
+        }
+    }"""
+    replacement_uninstall = """    private func uninstall() async {
+        guard DataManager.shared.model.multiLCStatus != 2 else {
+            showError("lc.appList.manageInPrimaryTip".loc)
+            return
+        }
+        let choice = await presentAppDeletionChoice(app: configuration.model)
+        let removeUserData: Bool
+        switch choice {
+        case .cancel:
+            return
+        case .keepData:
+            removeUserData = false
+        case .removeData:
+            removeUserData = true
+        }
+        do {
+            try configuration.model.deleteInstalledApp(
+                sharedModel: DataManager.shared.model,
+                removeUserData: removeUserData
+            )
+        } catch {
+            let message = String.localizedStringWithFormat("lc.appDelete.failed %@".loc, error.localizedDescription)
+            NSLog("[LC] Delete app failed: \\(message)")
+            showError(message)
+        }
+    }"""
+    patch_file(path, [(target_menu, replacement_menu), (target_uninstall, replacement_uninstall)])
+
+
+def patch_view_extensions(lc_root: Path) -> None:
+    path = lc_root / "LiveContainerSwiftUI/Utilities/ViewExtensions.swift"
+    target = """        if let presentedViewController {
+            presentedViewController.dismiss(animated: true, completion: presentError)
+        } else {
+            presentError()
+        }
+    }
+}"""
+    replacement = """        if let presentedViewController {
+            presentedViewController.dismiss(animated: true, completion: presentError)
+        } else {
+            presentError()
+        }
+    }
+
+    func presentAppDeletionChoice(app: LCAppModel) async -> LCAppModel.DeletionChoice {
+        let displayName = app.displayName
+        let hasData = app.hasCreatedDataFolder
+        let title = String.localizedStringWithFormat("lc.appDelete.confirmTitle %@".loc, displayName)
+        let message: String
+        if app.uiIsShared || app.appInfo.isShared {
+            message = hasData ? "lc.appDelete.sharedHasData".loc : "lc.appDelete.sharedNoData".loc
+        } else {
+            message = hasData ? "lc.appDelete.privateHasData".loc : "lc.appDelete.privateNoData".loc
+        }
+
+        guard viewIfLoaded?.window != nil else {
+            if let top = LCAppDeletionPresenter.topViewController(), top !== self {
+                return await top.presentAppDeletionChoice(app: app)
+            }
+            return .cancel
+        }
+
+        return await withUnsafeContinuation { continuation in
+            var resumed = false
+            let finish: (LCAppModel.DeletionChoice) -> Void = { choice in
+                if resumed {
+                    return
+                }
+                resumed = true
+                continuation.resume(returning: choice)
+            }
+            let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+            if hasData {
+                alert.addAction(UIAlertAction(title: "lc.appDelete.keepData".loc, style: .destructive) { _ in
+                    finish(.keepData)
+                })
+                alert.addAction(UIAlertAction(title: "lc.appDelete.wipeData".loc, style: .destructive) { _ in
+                    finish(.removeData)
+                })
+            } else {
+                alert.addAction(UIAlertAction(title: "lc.appDelete.deleteApp".loc, style: .destructive) { _ in
+                    finish(.keepData)
+                })
+            }
+            alert.addAction(UIAlertAction(title: "lc.common.cancel".loc, style: .cancel) { _ in
+                finish(.cancel)
+            })
+            self.present(alert, animated: true)
+        }
+    }
+}
+
+enum LCAppDeletionPresenter {
+    static func topViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let window = scenes.flatMap(\\.windows).first { $0.isKeyWindow } ?? scenes.first?.windows.first
+        var top = window?.rootViewController
+        while let presented = top?.presentedViewController {
+            top = presented
+        }
+        return top
+    }
+}"""
     patch_file(path, [(target, replacement)])
 
 
@@ -569,6 +1293,62 @@ def patch_xcstrings(lc_root: Path) -> None:
             "Built-in SideStore cannot be converted to a Shared App.",
             "内置 SideStore 不可转换为共享 App。",
         ),
+        "lc.appDelete.deleteApp": (
+            "Delete App",
+            "删除 App",
+        ),
+        "lc.appDelete.confirmTitle %@": (
+            "Delete \"%@\"?",
+            "删除「%@」？",
+        ),
+        "lc.appDelete.sharedHasData": (
+            "This is a Shared App. Deleting it removes the app from both the primary LiveContainer and LiveContainer2. Choose whether to keep user data.",
+            "这是共享 App，删除后主 LiveContainer 与 LiveContainer2 都将移除此应用。请选择是否保留用户数据。",
+        ),
+        "lc.appDelete.privateHasData": (
+            "Choose whether to delete only the app, or permanently delete the app together with its user data.",
+            "请选择仅删除应用本体，或连同用户数据一起彻底删除。",
+        ),
+        "lc.appDelete.sharedNoData": (
+            "This is a Shared App. Deleting it removes the app from both the primary LiveContainer and LiveContainer2.",
+            "这是共享 App，删除后主 LiveContainer 与 LiveContainer2 都将移除此应用。",
+        ),
+        "lc.appDelete.privateNoData": (
+            "This will delete the app.",
+            "将删除此应用。",
+        ),
+        "lc.appDelete.keepData": (
+            "Delete App (Keep Data)",
+            "删除 App（保留数据）",
+        ),
+        "lc.appDelete.wipeData": (
+            "Delete Completely (Including User Data)",
+            "彻底删除（含用户数据）",
+        ),
+        "lc.appDelete.failed %@": (
+            "Delete failed: %@",
+            "删除失败：%@",
+        ),
+        "lc.appUpgrade.detectedTitle %@": (
+            "Installed app \"%@\" was found",
+            "检测到已安装的「%@」",
+        ),
+        "lc.appUpgrade.message %@ %@": (
+            "Current version %@, new package version %@. Overwrite upgrade now? User data and the shared state will be kept.",
+            "当前版本 %@，新安装包版本 %@。是否直接覆盖升级？（将保留原有用户数据与共享状态）",
+        ),
+        "lc.appUpgrade.overwrite": (
+            "Overwrite Upgrade",
+            "覆盖升级",
+        ),
+        "lc.appUpgrade.failed %@": (
+            "Overwrite upgrade failed: %@",
+            "覆盖升级失败：%@",
+        ),
+        "lc.appUpgrade.destExists": (
+            "Another app already occupies this install location in the shared folder, so the overwrite upgrade cannot continue.",
+            "共享目录里已有其他 App 占用该安装位置，无法覆盖升级。",
+        ),
     }
 
     for key, (en_val, zh_val) in new_entries.items():
@@ -606,8 +1386,11 @@ def main() -> int:
 
     patch_utils_extensions(lc_root)
     patch_app_model(lc_root)
+    patch_install_overwrite(lc_root)
     patch_app_list_view(lc_root)
     patch_app_settings_view(lc_root)
+    patch_app_banner(lc_root)
+    patch_view_extensions(lc_root)
     patch_settings_view(lc_root)
     patch_multi_lc_view(lc_root)
     patch_xcstrings(lc_root)

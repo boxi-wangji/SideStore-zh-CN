@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       livecontainer_ref:
-        description: 'LiveContainer 源码分支或提交（默认 main）'
+        description: 'LiveContainer 源码提交（锁定 b0f53e8，补丁按此树编写）'
         required: false
         type: string
-        default: 'main'
+        default: 'b0f53e8934df325970e9b6ff52932a43b585c424'
       publish_release:
         description: '构建完成后同步发布纯净无私钥合体包到 GitHub Releases'
         required: false
@@ -153,7 +153,7 @@ jobs:
 
           python3 scripts/ci/workflow.py set-marketing-version "$FINAL_VERSION"
 
-          LC_REF="${{ inputs.livecontainer_ref || 'main' }}"
+          LC_REF="${{ inputs.livecontainer_ref || 'b0f53e8934df325970e9b6ff52932a43b585c424' }}"
           echo "LC_REF=$LC_REF" | tee -a "$GITHUB_ENV"
           echo "BUILD_NUM=$BUILD_NUM" | tee -a "$GITHUB_ENV"
           echo "SHORT_COMMIT=$SHORT_COMMIT" | tee -a "$GITHUB_ENV"
@@ -473,6 +473,17 @@ jobs:
                   b"lc.settings.multiLC.cannotConvertBuiltinSideStore",
                   b"Auto-convert to shared app failed",
                   b"Batch convert to shared failed",
+                  b"lc.appDelete.deleteApp",
+                  b"lc.appDelete.keepData",
+                  b"lc.appDelete.wipeData",
+                  b"lc.appDelete.sharedHasData",
+                  b"lc.appDelete.privateHasData",
+                  b"lc.appUpgrade.overwrite",
+                  b"lc.appUpgrade.detectedTitle %@",
+                  b"lc.appUpgrade.message %@ %@",
+                  b"[LC] Delete app removed bundle",
+                  b"[LC] Delete app failed",
+                  b"[LC] Overwrite upgrade",
               ):
                   assert marker in lc_ui_bin, f"Missing expected marker in LiveContainerSwiftUI binary: {marker!r}"
               print("OK: Auto-Shared & Batch-Convert binary markers verified in LiveContainerSwiftUI.framework")
@@ -512,6 +523,15 @@ jobs:
               assert not missing, f"Missing zh-Hans keys: {missing}"
               assert zh_s.get("lc.settings.autoConvertToSharedApp") == "新装 App 默认转为共享 App"
               assert zh_s.get("lc.settings.multiLC.convertAllPrivateToShared") == "将现有私有 App 全部转为共享 App"
+              assert zh_s.get("lc.appDelete.deleteApp") == "删除 App"
+              assert zh_s.get("lc.appDelete.keepData") == "删除 App（保留数据）"
+              assert zh_s.get("lc.appDelete.wipeData") == "彻底删除（含用户数据）"
+              assert zh_s.get("lc.appDelete.sharedHasData") == "这是共享 App，删除后主 LiveContainer 与 LiveContainer2 都将移除此应用。请选择是否保留用户数据。"
+              assert zh_s.get("lc.appDelete.privateHasData") == "请选择仅删除应用本体，或连同用户数据一起彻底删除。"
+              assert zh_s.get("lc.appDelete.sharedNoData") == "这是共享 App，删除后主 LiveContainer 与 LiveContainer2 都将移除此应用。"
+              assert zh_s.get("lc.appUpgrade.overwrite") == "覆盖升级"
+              assert zh_s.get("lc.appUpgrade.detectedTitle %@") == "检测到已安装的「%@」"
+              assert zh_s.get("lc.appUpgrade.message %@ %@") == "当前版本 %@，新安装包版本 %@。是否直接覆盖升级？（将保留原有用户数据与共享状态）"
               root_s = plistlib.loads(z.read("Payload/LiveContainer.app/Settings.bundle/zh-Hans.lproj/Root.strings"))
               assert "Open SideStore" in root_s
               print(f"OK: LiveContainer zh-Hans coverage = {len(zh_s)}/{len(en_s)} (100%) + Auto-Shared zh-Hans + Settings.bundle localized")
@@ -541,9 +561,11 @@ jobs:
           set -euo pipefail
           REL_TAG="lc-sidestore-zh-nightly-${BUILD_NUM}"
           cat > release-notes-lc-zh.md <<EOF
-          ## LiveContainer + SideStore 简体中文合体版 v2（源码编译每夜构建）
+          ## LiveContainer + SideStore 简体中文合体版 v3（源码编译每夜构建）
 
           - **LiveContainer 源码魔改基座**：基于官方 \`${LC_REF}\` (\`${LC_COMMIT}\`) 源码实编译
+            - 主 LiveContainer 长按菜单与设置页可直接删除共享 App（保留数据或彻底删除）
+            - 点「+」导入同 bundle id 的新 IPA 时覆盖升级，保留用户数据与共享状态
             - 新增「**新装 App 默认转为共享 App**」开关（默认开启，所有安装入口自动安全转为共享 App，排除内置 SideStore，异常安全回退）
             - 设置 → 多 LiveContainer 新增「**将现有私有 App 全部转为共享 App**」一键批量转换与结果提示
             - 全量简体中文 100% 覆盖（含新增词条 + \`Settings.bundle\`）
@@ -554,7 +576,7 @@ jobs:
 
           gh release create "$REL_TAG" \
             LiveContainer+SideStore-zh-CN-Nightly.ipa \
-            --title "LiveContainer + SideStore 简体中文合体版 v2 (${MARKETING_VERSION})" \
+            --title "LiveContainer + SideStore 简体中文合体版 v3 (${MARKETING_VERSION})" \
             --notes-file release-notes-lc-zh.md \
             --target "${GITHUB_SHA}" \
             --prerelease
