@@ -19,10 +19,10 @@ on:
         type: boolean
         default: false
       runner_os:
-        description: 'macOS 构建节点（默认 macos-15-intel 避开 arm64 拥堵排队，可选 macos-15）'
+        description: 'macOS 构建节点（默认 Apple Silicon macos-15）'
         required: false
         type: string
-        default: 'macos-15-intel'
+        default: 'macos-15'
   push:
     branches:
       - main
@@ -43,14 +43,14 @@ concurrency:
 jobs:
   build-livecontainer-sidestore-zh:
     name: Build LiveContainer+SideStore-zh-CN-Nightly.ipa (macOS 15)
-    runs-on: ${{ inputs.runner_os || 'macos-15-intel' }}
+    runs-on: ${{ inputs.runner_os || 'macos-15' }}
     timeout-minutes: 60
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
         with:
-          submodules: recursive
+          submodules: false
           fetch-depth: 0
 
       - name: Security Gate - Verify Repo Has Zero Pairing Files or Private Keys
@@ -62,7 +62,30 @@ jobs:
           fi
           echo "OK: Repository is clean (zero pairing files tracked)."
 
+      - name: Try Reuse Unchanged SideStore-zh-CN.ipa Artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          REUSED="false"
+          if [ "${{ inputs.clean_cache }}" != "true" ] && git cat-file -e aac575b3^{commit} 2>/dev/null; then
+            if git diff --quiet aac575b3..HEAD -- SideStore AltStore Shared SideBackup AltWidget Dependencies Makefile Build.xcconfig; then
+              echo "SideStore sources unchanged since aac575b3; attempting to reuse green Run 47351148038 SideStore-zh-CN.ipa..."
+              rm -f SideStore-zh-CN.ipa
+              if gh run download 47351148038 -R "${{ github.repository }}" -n "SideStore-zh-CN.ipa" -D . && test -s SideStore-zh-CN.ipa && unzip -t SideStore-zh-CN.ipa >/dev/null; then
+                REUSED="true"
+                ls -lh SideStore-zh-CN.ipa
+                echo "OK: Reused verified pure SideStore-zh-CN.ipa from Run 47351148038."
+              else
+                rm -f SideStore-zh-CN.ipa
+                echo "Artifact reuse unavailable; falling back to building SideStore-zh-CN.ipa from source."
+              fi
+            fi
+          fi
+          echo "SIDESTORE_REUSED=$REUSED" | tee -a "$GITHUB_ENV"
+
       - name: Ensure Submodules & Bundle Symlinks (ZIP-Upload Safe)
+        if: env.SIDESTORE_REUSED != 'true'
         run: |
           set -euo pipefail
 
@@ -165,16 +188,16 @@ jobs:
           echo "MARKETING_VERSION=$FINAL_VERSION" | tee -a "$GITHUB_ENV"
 
       - name: Cache Xcode DerivedData & SwiftPM
-        if: ${{ inputs.clean_cache != true }}
+        if: ${{ inputs.clean_cache != true && env.SIDESTORE_REUSED != 'true' }}
         uses: actions/cache@v4
         with:
           path: |
             ~/Library/Developer/Xcode/DerivedData
             ~/Library/Caches/org.swift.swiftpm
-          key: sidestore-zh-macos15-${{ github.ref_name }}-${{ hashFiles('AltStore.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'Dependencies/*/Package.swift') }}
+          key: sidestore-zh-macos15-${{ runner.arch }}-${{ github.ref_name }}-${{ hashFiles('AltStore.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'Dependencies/*/Package.swift') }}
           restore-keys: |
-            sidestore-zh-macos15-${{ github.ref_name }}-
-            sidestore-zh-macos15-
+            sidestore-zh-macos15-${{ runner.arch }}-${{ github.ref_name }}-
+            sidestore-zh-macos15-${{ runner.arch }}-
 
       - name: Clean Build Cache (Optional)
         if: ${{ inputs.clean_cache == true }}
@@ -184,6 +207,7 @@ jobs:
           python3 scripts/ci/workflow.py clean-spm-cache
 
       - name: Resolve Swift Package Dependencies
+        if: env.SIDESTORE_REUSED != 'true'
         run: |
           for attempt in 1 2 3; do
             if xcodebuild -resolvePackageDependencies -project AltStore.xcodeproj -scheme SideStore; then
@@ -194,6 +218,7 @@ jobs:
           done
 
       - name: Build Pure SideStore-zh-CN.ipa
+        if: env.SIDESTORE_REUSED != 'true'
         run: |
           set -euo pipefail
           mkdir -p build/logs
