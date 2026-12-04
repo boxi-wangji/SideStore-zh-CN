@@ -23,6 +23,9 @@ on:
     paths-ignore:
       - '**.md'
       - 'LICENSE'
+      - 'scripts/ci/patch_livecontainer.py'
+      - 'scripts/ci/test_lc_sources_core.swift'
+      - '.github/workflows/build-livecontainer-sidestore-zh.yml'
 
 permissions:
   contents: write

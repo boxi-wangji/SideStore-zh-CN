@@ -25,7 +25,7 @@ on:
       - 'SideStore/**'
       - 'AltStore/**'
       - 'Shared/**'
-      - 'scripts/ci/patch_livecontainer.py'
+      - 'scripts/ci/**'
       - '.github/workflows/build-livecontainer-sidestore-zh.yml'
 
 permissions:
@@ -220,6 +220,13 @@ jobs:
           echo "=== Applying Auto-Shared + zh-CN Source Patch ==="
           python3 scripts/ci/patch_livecontainer.py lc_src
           git -C lc_src diff --stat
+
+          echo "=== Running Swift Unit Tests on Patched LCSourceStateCore ==="
+          swiftc \
+            lc_src/LiveContainerSwiftUI/Utilities/LCSourceStateCore.swift \
+            scripts/ci/test_lc_sources_core.swift \
+            -o /tmp/test_lc_sources_core
+          /tmp/test_lc_sources_core
 
           echo "=== Preparing LiveContainer Dependencies (OpenSSL.xcframework) ==="
           (
@@ -484,6 +491,11 @@ jobs:
                   b"[LC] Delete app removed bundle",
                   b"[LC] Delete app failed",
                   b"[LC] Overwrite upgrade",
+                  b"LCAltStoreSourceExpansionStates",
+                  b"lc.sources.action.update",
+                  b"lc.sources.status.installed",
+                  b"lc.sources.reinstall.confirm",
+                  b"[LC] Source overwrite upgrade",
               ):
                   assert marker in lc_ui_bin, f"Missing expected marker in LiveContainerSwiftUI binary: {marker!r}"
               print("OK: Auto-Shared & Batch-Convert binary markers verified in LiveContainerSwiftUI.framework")
@@ -532,6 +544,14 @@ jobs:
               assert zh_s.get("lc.appUpgrade.overwrite") == "覆盖升级"
               assert zh_s.get("lc.appUpgrade.detectedTitle %@") == "检测到已安装的「%@」"
               assert zh_s.get("lc.appUpgrade.message %@ %@") == "当前版本 %@，新安装包版本 %@。是否直接覆盖升级？（将保留原有用户数据与共享状态）"
+              assert zh_s.get("lc.sources.action.update") == "更新"
+              assert zh_s.get("lc.sources.status.installed") == "已安装"
+              assert zh_s.get("lc.sources.reinstall.confirm") == "重新安装"
+              sources_period_keys = [
+                  k for k, v in zh_s.items()
+                  if k.startswith("lc.sources.") and isinstance(v, str) and v.endswith("。")
+              ]
+              assert not sources_period_keys, f"Unexpected trailing full-stop in lc.sources.*: {sources_period_keys}"
               root_s = plistlib.loads(z.read("Payload/LiveContainer.app/Settings.bundle/zh-Hans.lproj/Root.strings"))
               assert "Open SideStore" in root_s
               print(f"OK: LiveContainer zh-Hans coverage = {len(zh_s)}/{len(en_s)} (100%) + Auto-Shared zh-Hans + Settings.bundle localized")

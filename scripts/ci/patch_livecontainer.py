@@ -5,7 +5,9 @@
 3. Shared atomic conversion helper LCAppModel.convertToSharedApp(sharedModel:) protecting built-in SideStore
 4. Delete private and shared apps from the primary LiveContainer long-press menu and Settings
 5. Overwrite-upgrade an already installed bundle id while keeping user data and shared state
-6. 100% Simplified Chinese (zh-Hans) localization coverage in Resources/Localizable.xcstrings
+6. Sources tab default-expanded sections with per-URL persisted expansion state across refreshes, tab switches, and restarts
+7. Smart 3-state version + build comparison (Install / Update / Installed) scanning both private Applications and shared Shared/Applications, with 1-click seamless in-place update from Sources
+8. 100% Simplified Chinese (zh-Hans) localization coverage in Resources/Localizable.xcstrings
 """
 
 from __future__ import annotations
@@ -355,6 +357,401 @@ def patch_app_model(lc_root: Path) -> None:
     patch_file(path, [(target, replacement)])
 
 
+def patch_shared_model(lc_root: Path) -> None:
+    path = lc_root / "LiveContainerSwiftUI/Utilities/Shared.swift"
+    target = """    @Published var isJITModalOpen = false"""
+    replacement = """    @Published var isJITModalOpen = false
+    @Published var isInstallingApp = false"""
+    patch_file(path, [(target, replacement)])
+
+
+def write_source_state_core(lc_root: Path) -> None:
+    path = lc_root / "LiveContainerSwiftUI/Utilities/LCSourceStateCore.swift"
+    content = '''//
+//  LCSourceStateCore.swift
+//  LiveContainerSwiftUI
+//
+
+import Foundation
+
+public enum LCSourceInstallState: Equatable {
+    case notInstalled
+    case updateAvailable(installedVersion: String, installedBuild: String?)
+    case installed(installedVersion: String, installedBuild: String?)
+
+    public var isInstalled: Bool {
+        switch self {
+        case .notInstalled:
+            return false
+        case .updateAvailable, .installed:
+            return true
+        }
+    }
+}
+
+public struct LCInstalledAppRecord: Equatable, Hashable {
+    public let bundleIdentifier: String
+    public let shortVersion: String
+    public let buildVersion: String?
+    public let isShared: Bool
+
+    public init(bundleIdentifier: String, shortVersion: String, buildVersion: String?, isShared: Bool) {
+        self.bundleIdentifier = LCSourceVersionComparator.normalizeBundleIdentifier(bundleIdentifier)
+        self.shortVersion = shortVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBuild = buildVersion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.buildVersion = trimmedBuild.isEmpty ? nil : trimmedBuild
+        self.isShared = isShared
+    }
+
+    public var formattedVersion: String {
+        if let build = buildVersion, !build.isEmpty {
+            return "\\(shortVersion) (\\(build))"
+        }
+        return shortVersion
+    }
+}
+
+public enum LCSourceVersionComparator {
+    public static func normalizeBundleIdentifier(_ raw: String?) -> String {
+        (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private static func stripLeadingV(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count > 1 && (trimmed.hasPrefix("v") || trimmed.hasPrefix("V")) {
+            let second = trimmed[trimmed.index(after: trimmed.startIndex)]
+            if second.isNumber {
+                return String(trimmed.dropFirst())
+            }
+        }
+        return trimmed
+    }
+
+    private static func splitVersionCoreAndPrerelease(_ raw: String) -> (core: [String], prerelease: [String]?) {
+        let cleaned = stripLeadingV(raw)
+        let withoutBuildMeta = cleaned.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? cleaned
+        let parts = withoutBuildMeta.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        let coreStr = parts.first.map(String.init) ?? ""
+        let coreSegments = coreStr.isEmpty ? ["0"] : coreStr.split(separator: ".", omittingEmptySubsequences: false).map { $0.isEmpty ? "0" : String($0) }
+        if parts.count > 1 {
+            let preStr = String(parts[1])
+            let preSegments = preStr.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+            return (coreSegments, preSegments)
+        }
+        return (coreSegments, nil)
+    }
+
+    private static func compareSegment(_ lhs: String, _ rhs: String) -> ComparisonResult {
+        if let lNum = UInt64(lhs), let rNum = UInt64(rhs) {
+            if lNum < rNum { return .orderedAscending }
+            if lNum > rNum { return .orderedDescending }
+            return .orderedSame
+        }
+        let lDigits = String(lhs.prefix(while: { $0.isASCII && $0.isNumber }))
+        let rDigits = String(rhs.prefix(while: { $0.isASCII && $0.isNumber }))
+        if let lNum = UInt64(lDigits), let rNum = UInt64(rDigits), lNum != rNum {
+            return lNum < rNum ? .orderedAscending : .orderedDescending
+        }
+        return lhs.compare(rhs, options: [.numeric, .caseInsensitive])
+    }
+
+    public static func compareShortVersions(_ lhsRaw: String, _ rhsRaw: String) -> ComparisonResult {
+        let lhs = splitVersionCoreAndPrerelease(lhsRaw)
+        let rhs = splitVersionCoreAndPrerelease(rhsRaw)
+        let count = max(lhs.core.count, rhs.core.count)
+        for idx in 0..<count {
+            let lSeg = idx < lhs.core.count ? lhs.core[idx] : "0"
+            let rSeg = idx < rhs.core.count ? rhs.core[idx] : "0"
+            let cmp = compareSegment(lSeg, rSeg)
+            if cmp != .orderedSame {
+                return cmp
+            }
+        }
+        switch (lhs.prerelease, rhs.prerelease) {
+        case (nil, nil):
+            return .orderedSame
+        case (.some, nil):
+            return .orderedAscending
+        case (nil, .some):
+            return .orderedDescending
+        case let (.some(lPre), .some(rPre)):
+            let preCount = max(lPre.count, rPre.count)
+            for idx in 0..<preCount {
+                if idx >= lPre.count { return .orderedAscending }
+                if idx >= rPre.count { return .orderedDescending }
+                let cmp = compareSegment(lPre[idx], rPre[idx])
+                if cmp != .orderedSame {
+                    return cmp
+                }
+            }
+            return .orderedSame
+        }
+    }
+
+    public static func compareBuildVersions(_ lhsRaw: String, _ rhsRaw: String) -> ComparisonResult {
+        let separators = CharacterSet(charactersIn: ".-_ ")
+        let lhsParts = stripLeadingV(lhsRaw).components(separatedBy: separators).filter { !$0.isEmpty }
+        let rhsParts = stripLeadingV(rhsRaw).components(separatedBy: separators).filter { !$0.isEmpty }
+        if lhsParts.isEmpty && rhsParts.isEmpty {
+            return .orderedSame
+        }
+        let count = max(lhsParts.count, rhsParts.count)
+        for idx in 0..<count {
+            let lPart = idx < lhsParts.count ? lhsParts[idx] : "0"
+            let rPart = idx < rhsParts.count ? rhsParts[idx] : "0"
+            let cmp = compareSegment(lPart, rPart)
+            if cmp != .orderedSame {
+                return cmp
+            }
+        }
+        return .orderedSame
+    }
+
+    public static func evaluate(
+        remoteVersion: String?,
+        remoteBuild: String?,
+        installed: LCInstalledAppRecord?
+    ) -> LCSourceInstallState {
+        guard let installed else {
+            return .notInstalled
+        }
+        let rVer = (remoteVersion ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if rVer.isEmpty {
+            return .installed(installedVersion: installed.shortVersion, installedBuild: installed.buildVersion)
+        }
+        let shortCmp = compareShortVersions(rVer, installed.shortVersion)
+        if shortCmp == .orderedDescending {
+            return .updateAvailable(installedVersion: installed.shortVersion, installedBuild: installed.buildVersion)
+        }
+        if shortCmp == .orderedAscending {
+            return .installed(installedVersion: installed.shortVersion, installedBuild: installed.buildVersion)
+        }
+        let rBuild = (remoteBuild ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let iBuild = (installed.buildVersion ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if rBuild.isEmpty {
+            return .installed(installedVersion: installed.shortVersion, installedBuild: installed.buildVersion)
+        }
+        if iBuild.isEmpty {
+            return .updateAvailable(installedVersion: installed.shortVersion, installedBuild: installed.buildVersion)
+        }
+        if compareBuildVersions(rBuild, iBuild) == .orderedDescending {
+            return .updateAvailable(installedVersion: installed.shortVersion, installedBuild: installed.buildVersion)
+        }
+        return .installed(installedVersion: installed.shortVersion, installedBuild: installed.buildVersion)
+    }
+
+    public static func isPreferredRecord(_ candidate: LCInstalledAppRecord, over existing: LCInstalledAppRecord) -> Bool {
+        let shortCmp = compareShortVersions(candidate.shortVersion, existing.shortVersion)
+        if shortCmp != .orderedSame {
+            return shortCmp == .orderedDescending
+        }
+        let cBuild = candidate.buildVersion ?? ""
+        let eBuild = existing.buildVersion ?? ""
+        if !cBuild.isEmpty || !eBuild.isEmpty {
+            let buildCmp = compareBuildVersions(cBuild.isEmpty ? "0" : cBuild, eBuild.isEmpty ? "0" : eBuild)
+            if buildCmp != .orderedSame {
+                return buildCmp == .orderedDescending
+            }
+        }
+        if candidate.isShared != existing.isShared {
+            return candidate.isShared
+        }
+        return false
+    }
+
+    public static func recordsFromAppBundle(
+        at folder: URL,
+        isShared: Bool,
+        fallbackBundleID: String? = nil,
+        excludedBundleIDs: Set<String> = ["com.kdt.livecontainer", "com.sidestore.sidestore"]
+    ) -> [LCInstalledAppRecord] {
+        let infoPlist = NSDictionary(contentsOf: folder.appendingPathComponent("Info.plist")) as? [String: Any]
+        let lcInfoPlist = NSDictionary(contentsOf: folder.appendingPathComponent("LCAppInfo.plist")) as? [String: Any]
+
+        let rawShort = (infoPlist?["CFBundleShortVersionString"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawBuild = (infoPlist?["CFBundleVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let shortVersion = !rawShort.isEmpty ? rawShort : rawBuild
+        guard !shortVersion.isEmpty else {
+            return []
+        }
+        let buildVersion: String? = rawBuild.isEmpty ? nil : rawBuild
+
+        var candidateIDs: [String] = []
+        let originalID = normalizeBundleIdentifier(lcInfoPlist?["LCOrignalBundleIdentifier"] as? String)
+        let lcSavedID = normalizeBundleIdentifier(infoPlist?["LCBundleIdentifier"] as? String)
+        let cfBundleID = normalizeBundleIdentifier(infoPlist?["CFBundleIdentifier"] as? String)
+        let useLCBundleID = (lcInfoPlist?["doUseLCBundleId"] as? Bool) ?? false
+        let fallbackID = normalizeBundleIdentifier(fallbackBundleID)
+
+        for id in [originalID, lcSavedID, fallbackID] where !id.isEmpty && id != "unknown" && id != "?" {
+            if !excludedBundleIDs.contains(id) && !candidateIDs.contains(id) {
+                candidateIDs.append(id)
+            }
+        }
+        if !cfBundleID.isEmpty && cfBundleID != "unknown" && !(useLCBundleID && !originalID.isEmpty) {
+            if !excludedBundleIDs.contains(cfBundleID) && !candidateIDs.contains(cfBundleID) {
+                candidateIDs.append(cfBundleID)
+            }
+        }
+
+        return candidateIDs.map { id in
+            LCInstalledAppRecord(
+                bundleIdentifier: id,
+                shortVersion: shortVersion,
+                buildVersion: buildVersion,
+                isShared: isShared
+            )
+        }
+    }
+
+    public static func scanInstalledBundles(
+        roots: [(url: URL, isShared: Bool)],
+        extraRecords: [LCInstalledAppRecord] = [],
+        excludedBundleIDs: Set<String> = ["com.kdt.livecontainer", "com.sidestore.sidestore"]
+    ) -> [String: LCInstalledAppRecord] {
+        var merged: [String: LCInstalledAppRecord] = [:]
+        func merge(_ record: LCInstalledAppRecord) {
+            let key = record.bundleIdentifier
+            guard !key.isEmpty, !excludedBundleIDs.contains(key) else { return }
+            if let existing = merged[key] {
+                if isPreferredRecord(record, over: existing) {
+                    merged[key] = record
+                }
+            } else {
+                merged[key] = record
+            }
+        }
+
+        for record in extraRecords {
+            merge(record)
+        }
+
+        let fm = FileManager.default
+        var visitedPaths = Set<String>()
+        for (rootURL, isShared) in roots {
+            let resolvedPath = rootURL.resolvingSymlinksInPath().standardizedFileURL.path
+            guard visitedPaths.insert(resolvedPath).inserted else {
+                continue
+            }
+            guard let entries = try? fm.contentsOfDirectory(atPath: resolvedPath) else {
+                continue
+            }
+            for entry in entries where entry.hasSuffix(".app") {
+                let appFolder = URL(fileURLWithPath: resolvedPath).appendingPathComponent(entry)
+                for record in recordsFromAppBundle(
+                    at: appFolder,
+                    isShared: isShared,
+                    excludedBundleIDs: excludedBundleIDs
+                ) {
+                    merge(record)
+                }
+            }
+        }
+        return merged
+    }
+}
+
+public struct LCSourceExpansionStore {
+    public static let defaultsKey = "LCAltStoreSourceExpansionStates"
+    private let defaults: UserDefaults
+    public private(set) var states: [String: Bool]
+
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        var loaded: [String: Bool] = [:]
+        if let raw = defaults.dictionary(forKey: Self.defaultsKey) {
+            for (k, v) in raw {
+                if let b = v as? Bool {
+                    loaded[k] = b
+                } else if let n = v as? NSNumber {
+                    loaded[k] = n.boolValue
+                }
+            }
+        }
+        self.states = loaded
+    }
+
+    public static func canonicalKey(for url: URL) -> String {
+        var s = url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
+        while s.count > 1 && s.hasSuffix("/") {
+            s.removeLast()
+        }
+        return s
+    }
+
+    public func isExpanded(_ url: URL) -> Bool {
+        let key = Self.canonicalKey(for: url)
+        return states[key] ?? true
+    }
+
+    public mutating func setExpanded(_ expanded: Bool, for url: URL) {
+        let key = Self.canonicalKey(for: url)
+        states[key] = expanded
+        persist()
+    }
+
+    @discardableResult
+    public mutating func toggleExpanded(for url: URL) -> Bool {
+        let next = !isExpanded(url)
+        setExpanded(next, for: url)
+        return next
+    }
+
+    public mutating func ensureDefaultExpanded(for url: URL) {
+        let key = Self.canonicalKey(for: url)
+        if states[key] == nil {
+            states[key] = true
+            persist()
+        }
+    }
+
+    public mutating func removeState(for url: URL) {
+        let key = Self.canonicalKey(for: url)
+        if states.removeValue(forKey: key) != nil {
+            persist()
+        }
+    }
+
+    private func persist() {
+        defaults.set(states, forKey: Self.defaultsKey)
+    }
+}
+
+public enum LCSourceFeedFlexibleValue {
+    public static func decodeString<K: CodingKey>(from container: KeyedDecodingContainer<K>, forKey key: K) -> String? {
+        if let str = try? container.decodeIfPresent(String.self, forKey: key) {
+            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        if let i64 = try? container.decodeIfPresent(Int64.self, forKey: key) {
+            return String(i64)
+        }
+        if let u64 = try? container.decodeIfPresent(UInt64.self, forKey: key) {
+            return String(u64)
+        }
+        if let dbl = try? container.decodeIfPresent(Double.self, forKey: key) {
+            if dbl.rounded(.towardZero) == dbl {
+                return String(Int64(dbl))
+            }
+            return String(dbl)
+        }
+        return nil
+    }
+
+    public static func resolveBuildVersion(primary: String?, secondary: String?, fallback: String? = nil) -> String? {
+        for candidate in [primary, secondary, fallback] {
+            if let val = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !val.isEmpty {
+                return val
+            }
+        }
+        return nil
+    }
+}
+'''
+    path.write_text(content, encoding="utf-8")
+    print(f"Wrote: {path}")
+
+
 def patch_install_overwrite(lc_root: Path) -> None:
     path = lc_root / "LiveContainerSwiftUI/Views/AppList/LCAppListView.swift"
     target = """        var appRelativePath = "\\(newAppInfo.bundleIdentifier()!.sanitizeNonACSII()).app"
@@ -419,21 +816,22 @@ def patch_install_overwrite(lc_root: Path) -> None:
         var appToReplace : LCAppModel? = nil
         var upgradeFinalURL: URL? = nil
         var upgradeStagingURL: URL? = nil
-        let newBundleId = newAppInfo.bundleIdentifier() ?? ""
+        let newBundleId = (newAppInfo.bundleIdentifier() ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let newBundleIdLower = newBundleId.lowercased()
 
         func bundleIdentifiers(at folder: URL) -> Set<String> {
             var ids = Set<String>()
             if let info = NSDictionary(contentsOf: folder.appendingPathComponent("Info.plist")) as? [String: Any] {
                 if let id = info["CFBundleIdentifier"] as? String, !id.isEmpty {
-                    ids.insert(id)
+                    ids.insert(id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
                 }
                 if let id = info["LCBundleIdentifier"] as? String, !id.isEmpty {
-                    ids.insert(id)
+                    ids.insert(id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
                 }
             }
             if let info = NSDictionary(contentsOf: folder.appendingPathComponent("LCAppInfo.plist")) as? [String: Any] {
                 if let id = info["LCOrignalBundleIdentifier"] as? String, !id.isEmpty {
-                    ids.insert(id)
+                    ids.insert(id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
                 }
             }
             return ids
@@ -443,8 +841,8 @@ def patch_install_overwrite(lc_root: Path) -> None:
             if app.isBuiltInSideStore {
                 return false
             }
-            let id = app.appInfo.bundleIdentifier() ?? ""
-            return !newBundleId.isEmpty && id == newBundleId
+            let id = (app.appInfo.bundleIdentifier() ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return !newBundleIdLower.isEmpty && id == newBundleIdLower
         }
         var matchedModel = memoryHits.first(where: { $0.uiIsShared || $0.appInfo.isShared }) ?? memoryHits.first
         var matchedShared = false
@@ -455,7 +853,7 @@ def patch_install_overwrite(lc_root: Path) -> None:
             matchedRelative = model.appInfo.relativeBundlePath ?? appRelativePath
             let base = matchedShared ? LCPath.lcGroupBundlePath : LCPath.bundlePath
             matchedFolder = base.appendingPathComponent(matchedRelative)
-        } else if !newBundleId.isEmpty {
+        } else if !newBundleIdLower.isEmpty {
             let roots: [(URL, Bool)] = [(LCPath.lcGroupBundlePath, true), (LCPath.bundlePath, false)]
             scanRoots: for (base, shared) in roots {
                 guard let names = try? fm.contentsOfDirectory(atPath: base.path) else {
@@ -463,7 +861,7 @@ def patch_install_overwrite(lc_root: Path) -> None:
                 }
                 for name in names where name.hasSuffix(".app") {
                     let folder = base.appendingPathComponent(name)
-                    if bundleIdentifiers(at: folder).contains(newBundleId) {
+                    if bundleIdentifiers(at: folder).contains(newBundleIdLower) {
                         matchedShared = shared
                         matchedRelative = name
                         matchedFolder = folder
@@ -576,6 +974,44 @@ def patch_install_overwrite(lc_root: Path) -> None:
 
 def patch_app_list_view(lc_root: Path) -> None:
     path = lc_root / "LiveContainerSwiftUI/Views/AppList/LCAppListView.swift"
+    target_appear = """            .onAppear {
+                if !didAppear {
+                    onAppear()
+                }
+            }"""
+    replacement_appear = """            .onAppear {
+                onAppear()
+            }
+            .onChange(of: sharedModel.apps) { apps in
+                for app in apps where app.delegate == nil {
+                    app.delegate = self
+                }
+            }
+            .onChange(of: sharedModel.hiddenApps) { apps in
+                for app in apps where app.delegate == nil {
+                    app.delegate = self
+                }
+            }"""
+
+    target_guard_url = """    func installFromUrl(urlStr: String) async {
+        // ignore any install request if we are installing another app
+        if self.installprogressVisible {
+            return
+        }"""
+    replacement_guard_url = """    func installFromUrl(urlStr: String) async {
+        // ignore any install request if we are installing another app
+        if self.installprogressVisible || sharedModel.isInstallingApp {
+            return
+        }
+        await MainActor.run {
+            sharedModel.isInstallingApp = true
+        }
+        defer {
+            Task { @MainActor in
+                sharedModel.isInstallingApp = false
+            }
+        }"""
+
     target = """        DispatchQueue.main.async {
             if let appToReplace {
                 let newAppModel = LCAppModel(appInfo: finalNewApp, delegate: self)
@@ -623,6 +1059,11 @@ def patch_app_list_view(lc_root: Path) -> None:
                 }
                 finalNewApp.setBundlePath(finalURL.path)
                 finalNewApp.relativeBundlePath = finalURL.lastPathComponent
+                finalNewApp.isShared = matchedShared
+                if let appToReplace {
+                    finalNewApp.remark = appToReplace.appInfo.remark
+                }
+                finalNewApp.clearIconCache()
                 finalNewApp.save()
                 NSLog("[LC] Overwrite upgrade \\(finalURL.lastPathComponent)")
             } catch {
@@ -652,11 +1093,25 @@ def patch_app_list_view(lc_root: Path) -> None:
                 }
                 
                 if appToReplace.uiIsHidden {
-                    sharedModel.hiddenApps.removeAll { $0 == appToReplace }
-                    sharedModel.hiddenApps.append(newAppModel)
+                    if let idx = sharedModel.hiddenApps.firstIndex(where: { $0 == appToReplace }) {
+                        sharedModel.hiddenApps[idx] = newAppModel
+                    } else {
+                        sharedModel.hiddenApps.removeAll { $0 == appToReplace }
+                        sharedModel.hiddenApps.append(newAppModel)
+                    }
                 } else {
-                    sharedModel.apps.removeAll { $0 == appToReplace }
-                    sharedModel.apps.append(newAppModel)
+                    if let idx = sharedModel.apps.firstIndex(where: { $0 == appToReplace }) {
+                        sharedModel.apps[idx] = newAppModel
+                    } else {
+                        sharedModel.apps.removeAll { $0 == appToReplace }
+                        sharedModel.apps.append(newAppModel)
+                    }
+                }
+                if !newAppModel.uiIsHidden,
+                   let urlSchemes = finalNewApp.urlSchemes() as? [Any],
+                   !urlSchemes.isEmpty,
+                   let sharedDefaults = UserDefaults.lcShared() {
+                    sharedDefaults.mutableArrayValue(forKey: "LCGuestURLSchemes").addObjects(from: urlSchemes)
                 }
 
             } else {
@@ -684,7 +1139,14 @@ def patch_app_list_view(lc_root: Path) -> None:
             self.installprogressVisible = false
         }"""
 
-    patch_file(path, [(target, replacement)])
+    patch_file(
+        path,
+        [
+            (target_appear, replacement_appear),
+            (target, replacement),
+            (target_guard_url, replacement_guard_url),
+        ],
+    )
 
 
 def patch_app_settings_view(lc_root: Path) -> None:
@@ -1241,6 +1703,1767 @@ def patch_multi_lc_view(lc_root: Path) -> None:
     )
 
 
+def patch_sources_view(lc_root: Path) -> None:
+    path = lc_root / "LiveContainerSwiftUI/Views/LCAltStoreSourcesView.swift"
+
+    target_models = """struct AltStoreSourceApp: Identifiable, Hashable {
+    let id = UUID()
+    let name: String
+    let bundleIdentifier: String
+    let developerName: String?
+    let subtitle: String?
+    let description: String?
+    let iconURL: URL?
+    let tintColor: Color?
+    let screenshots: [URL]
+    let versions: [AltStoreSourceAppVersion]
+    let latestVersion: AltStoreSourceAppVersion?
+    let isBeta: Bool
+}"""
+
+    replacement_models = """struct AltStoreSourceApp: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let bundleIdentifier: String
+    let developerName: String?
+    let subtitle: String?
+    let description: String?
+    let iconURL: URL?
+    let tintColor: Color?
+    let screenshots: [URL]
+    let versions: [AltStoreSourceAppVersion]
+    let latestVersion: AltStoreSourceAppVersion?
+    let isBeta: Bool
+}"""
+
+    target_responses = """private struct AltStoreSourceAppResponse: Decodable {
+    let beta: Bool?
+    let name: String?
+    let bundleIdentifier: String?
+    let developerName: String?
+    let subtitle: String?
+    let version: String?
+    let versionDate: String?
+    let versionDescription: String?
+    let downloadURL: String?
+    let localizedDescription: String?
+    let iconURL: String?
+    let tintColor: String?
+    let screenshotURLs: [String]?
+    let versions: [AltStoreSourceAppVersionResponse]?
+    
+    enum CodingKeys: String, CodingKey {
+        case beta
+        case name
+        case bundleIdentifier
+        case developerName
+        case subtitle
+        case version
+        case versionDate
+        case versionDescription
+        case downloadURL
+        case localizedDescription
+        case iconURL
+        case tintColor
+        case screenshotURLs
+        case versions
+    }
+}
+
+private struct AltStoreSourceAppVersionResponse: Decodable {
+    let version: String?
+    let buildVersion: String?
+    let date: String?
+    let localizedDescription: String?
+    let downloadURL: String?
+    let size: Int64?
+    
+    enum CodingKeys: String, CodingKey {
+        case version
+        case buildVersion = "buildNumber"
+        case date
+        case localizedDescription
+        case downloadURL
+        case size
+    }
+}"""
+
+    replacement_responses = """private struct AltStoreSourceAppResponse: Decodable {
+    let beta: Bool?
+    let name: String?
+    let bundleIdentifier: String?
+    let developerName: String?
+    let subtitle: String?
+    let version: String?
+    let buildVersion: String?
+    let versionDate: String?
+    let versionDescription: String?
+    let downloadURL: String?
+    let localizedDescription: String?
+    let iconURL: String?
+    let tintColor: String?
+    let screenshotURLs: [String]?
+    let versions: [AltStoreSourceAppVersionResponse]?
+
+    enum CodingKeys: String, CodingKey {
+        case beta
+        case name
+        case bundleIdentifier
+        case developerName
+        case subtitle
+        case version
+        case buildVersion
+        case buildNumber
+        case versionDate
+        case versionDescription
+        case downloadURL
+        case localizedDescription
+        case iconURL
+        case tintColor
+        case screenshotURLs
+        case versions
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        beta = try? c.decodeIfPresent(Bool.self, forKey: .beta)
+        name = try? c.decodeIfPresent(String.self, forKey: .name)
+        bundleIdentifier = try? c.decodeIfPresent(String.self, forKey: .bundleIdentifier)
+        developerName = try? c.decodeIfPresent(String.self, forKey: .developerName)
+        subtitle = try? c.decodeIfPresent(String.self, forKey: .subtitle)
+        version = LCSourceFeedFlexibleValue.decodeString(from: c, forKey: .version)
+        let bv = LCSourceFeedFlexibleValue.decodeString(from: c, forKey: .buildVersion)
+        let bn = LCSourceFeedFlexibleValue.decodeString(from: c, forKey: .buildNumber)
+        buildVersion = LCSourceFeedFlexibleValue.resolveBuildVersion(primary: bv, secondary: bn)
+        versionDate = try? c.decodeIfPresent(String.self, forKey: .versionDate)
+        versionDescription = try? c.decodeIfPresent(String.self, forKey: .versionDescription)
+        downloadURL = try? c.decodeIfPresent(String.self, forKey: .downloadURL)
+        localizedDescription = try? c.decodeIfPresent(String.self, forKey: .localizedDescription)
+        iconURL = try? c.decodeIfPresent(String.self, forKey: .iconURL)
+        tintColor = try? c.decodeIfPresent(String.self, forKey: .tintColor)
+        screenshotURLs = try? c.decodeIfPresent([String].self, forKey: .screenshotURLs)
+        versions = try? c.decodeIfPresent([AltStoreSourceAppVersionResponse].self, forKey: .versions)
+    }
+}
+
+private struct AltStoreSourceAppVersionResponse: Decodable {
+    let version: String?
+    let buildVersion: String?
+    let date: String?
+    let localizedDescription: String?
+    let downloadURL: String?
+    let size: Int64?
+
+    enum CodingKeys: String, CodingKey {
+        case version
+        case buildVersion
+        case buildNumber
+        case date
+        case localizedDescription
+        case downloadURL
+        case size
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = LCSourceFeedFlexibleValue.decodeString(from: c, forKey: .version)
+        let bv = LCSourceFeedFlexibleValue.decodeString(from: c, forKey: .buildVersion)
+        let bn = LCSourceFeedFlexibleValue.decodeString(from: c, forKey: .buildNumber)
+        buildVersion = LCSourceFeedFlexibleValue.resolveBuildVersion(primary: bv, secondary: bn)
+        date = try? c.decodeIfPresent(String.self, forKey: .date)
+        localizedDescription = try? c.decodeIfPresent(String.self, forKey: .localizedDescription)
+        downloadURL = try? c.decodeIfPresent(String.self, forKey: .downloadURL)
+        size = try? c.decodeIfPresent(Int64.self, forKey: .size)
+    }
+}"""
+
+    target_vm = """    @Published private(set) var sources: [SourceItem] = []
+    @Published var isRefreshingAll = false
+    private let defaultsKey = "LCAltStoreSourceURLs"
+
+    private let cacheDirectoryName = "AltStoreSourceCache"
+    private var hasLoadedSources = false
+    
+    func loadSourcesIfNeeded() {
+        guard !hasLoadedSources else { return }
+        hasLoadedSources = true
+        loadStoredSources()
+        Task {
+            await refreshAllSources()
+        }
+    }
+    
+    func addSource(from rawValue: String) async -> String? {
+        guard let normalizedURL = normalizeSourceURL(from: rawValue) else {
+            return "lc.sources.error.invalidUrl".loc
+        }
+        
+        if sources.contains(where: { $0.url == normalizedURL }) {
+            return "lc.sources.error.duplicate".loc
+        }
+        
+        sources.append(SourceItem(url: normalizedURL, isLoading: true))
+        persistSources()
+        await refreshSource(url: normalizedURL)
+        return nil
+    }
+    
+    func removeSource(_ item: SourceItem) {
+        sources.removeAll { $0.id == item.id }
+        persistSources()
+        removeCache(for: item.url)
+    }
+    
+    func refreshSource(_ item: SourceItem) async {
+        await refreshSource(url: item.url)
+    }
+    
+    func refreshAllSources() async {
+        guard !sources.isEmpty else {
+            return
+        }
+        isRefreshingAll = true
+        for url in sources.map({ $0.url }) {
+            await refreshSource(url: url)
+        }
+        isRefreshingAll = false
+    }
+    
+    private func refreshSource(url: URL) async {
+        guard let index = sources.firstIndex(where: { $0.url == url }) else {
+            return
+        }
+        sources[index].isLoading = true
+        sources[index].error = nil
+        let previousData = cachedData(for: url)
+        do {
+            let (source, data) = try await AltStoreSourceLoader.load(from: url)
+            guard let sourceIndex = sources.firstIndex(where: { $0.url == url }) else {
+                return
+            }
+            if let previousData, previousData == data {
+                sources[sourceIndex].isLoading = false
+                return
+            }
+            sources[sourceIndex].source = source
+            sources[sourceIndex].isLoading = false
+            storeCache(data, for: url)
+        } catch {
+            if let sourceIndex = sources.firstIndex(where: { $0.url == url }) {
+                sources[sourceIndex].error = error.localizedDescription
+                sources[sourceIndex].isLoading = false
+            }
+        }
+    }"""
+
+    replacement_vm = """    @Published private(set) var sources: [SourceItem] = []
+    @Published var isRefreshingAll = false
+    @Published private(set) var expansionStore = LCSourceExpansionStore()
+    @Published private(set) var installedApps: [String: LCInstalledAppRecord] = [:]
+    private let defaultsKey = "LCAltStoreSourceURLs"
+
+    private let cacheDirectoryName = "AltStoreSourceCache"
+    private var hasLoadedSources = false
+
+    init() {
+        loadStoredSources()
+        refreshInstalledApps(sharedModel: DataManager.shared.model)
+    }
+
+    func isSourceExpanded(_ url: URL) -> Bool {
+        expansionStore.isExpanded(url)
+    }
+
+    func toggleExpansion(for url: URL) {
+        _ = expansionStore.toggleExpanded(for: url)
+    }
+
+    func installState(for app: AltStoreSourceApp) -> LCSourceInstallState {
+        let key = LCSourceVersionComparator.normalizeBundleIdentifier(app.bundleIdentifier)
+        let record = installedApps[key]
+        return LCSourceVersionComparator.evaluate(
+            remoteVersion: app.latestVersion?.version,
+            remoteBuild: app.latestVersion?.buildVersion,
+            installed: record
+        )
+    }
+
+    func refreshInstalledApps(sharedModel: SharedModel) {
+        var memoryRecords: [LCInstalledAppRecord] = []
+        for app in (sharedModel.apps + sharedModel.hiddenApps) where !app.isBuiltInSideStore {
+            let isShared = app.uiIsShared || app.appInfo.isShared
+            if let bundlePath = app.appInfo.bundlePath(), !bundlePath.isEmpty {
+                let folder = URL(fileURLWithPath: bundlePath)
+                let diskRecords = LCSourceVersionComparator.recordsFromAppBundle(
+                    at: folder,
+                    isShared: isShared,
+                    fallbackBundleID: app.appInfo.bundleIdentifier()
+                )
+                if !diskRecords.isEmpty {
+                    memoryRecords.append(contentsOf: diskRecords)
+                    continue
+                }
+            }
+            let bid = LCSourceVersionComparator.normalizeBundleIdentifier(app.appInfo.bundleIdentifier())
+            let ver = (app.appInfo.version() ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !bid.isEmpty && bid != "unknown" && bid != "?" && !ver.isEmpty && ver != "Unknown" && ver != "?" {
+                memoryRecords.append(
+                    LCInstalledAppRecord(
+                        bundleIdentifier: bid,
+                        shortVersion: ver,
+                        buildVersion: nil,
+                        isShared: isShared
+                    )
+                )
+            }
+        }
+
+        let roots: [(url: URL, isShared: Bool)] = [
+            (LCPath.lcGroupBundlePath, true),
+            (LCPath.docPath.appendingPathComponent("Shared/Applications"), true),
+            (LCPath.bundlePath, false),
+        ]
+        let scanned = LCSourceVersionComparator.scanInstalledBundles(
+            roots: roots,
+            extraRecords: memoryRecords
+        )
+        if installedApps != scanned {
+            installedApps = scanned
+        }
+    }
+
+    func loadSourcesIfNeeded() {
+        refreshInstalledApps(sharedModel: DataManager.shared.model)
+        guard !hasLoadedSources else { return }
+        hasLoadedSources = true
+        if sources.isEmpty {
+            loadStoredSources()
+        }
+        Task {
+            await refreshAllSources()
+        }
+    }
+
+    func addSource(from rawValue: String) async -> String? {
+        guard let normalizedURL = normalizeSourceURL(from: rawValue) else {
+            return "lc.sources.error.invalidUrl".loc
+        }
+
+        if sources.contains(where: { $0.url == normalizedURL }) {
+            return "lc.sources.error.duplicate".loc
+        }
+
+        expansionStore.ensureDefaultExpanded(for: normalizedURL)
+        sources.append(SourceItem(url: normalizedURL, isLoading: true))
+        persistSources()
+        await refreshSource(url: normalizedURL)
+        return nil
+    }
+
+    func removeSource(_ item: SourceItem) {
+        sources.removeAll { $0.id == item.id }
+        expansionStore.removeState(for: item.url)
+        persistSources()
+        removeCache(for: item.url)
+    }
+
+    func refreshSource(_ item: SourceItem) async {
+        refreshInstalledApps(sharedModel: DataManager.shared.model)
+        await refreshSource(url: item.url)
+        refreshInstalledApps(sharedModel: DataManager.shared.model)
+    }
+
+    func refreshAllSources() async {
+        refreshInstalledApps(sharedModel: DataManager.shared.model)
+        guard !sources.isEmpty else {
+            return
+        }
+        isRefreshingAll = true
+        for url in sources.map({ $0.url }) {
+            await refreshSource(url: url)
+        }
+        isRefreshingAll = false
+        refreshInstalledApps(sharedModel: DataManager.shared.model)
+    }
+
+    private func refreshSource(url: URL) async {
+        guard let index = sources.firstIndex(where: { $0.url == url }) else {
+            return
+        }
+        sources[index].isLoading = true
+        sources[index].error = nil
+        let previousData = cachedData(for: url)
+        do {
+            let (source, data) = try await AltStoreSourceLoader.load(from: url)
+            guard let sourceIndex = sources.firstIndex(where: { $0.url == url }) else {
+                return
+            }
+            if let previousData, previousData == data, sources[sourceIndex].source != nil {
+                sources[sourceIndex].isLoading = false
+                return
+            }
+            sources[sourceIndex].source = source
+            sources[sourceIndex].isLoading = false
+            storeCache(data, for: url)
+        } catch {
+            if let sourceIndex = sources.firstIndex(where: { $0.url == url }) {
+                sources[sourceIndex].error = error.localizedDescription
+                sources[sourceIndex].isLoading = false
+            }
+        }
+    }"""
+
+    target_loader = """        let apps = (response.apps ?? []).compactMap { appResponse in
+            buildApp(from: appResponse, baseURL: baseURL, fallbackTint: response.tintColor)
+        }
+        return AltStoreSource(
+            name: name,
+            identifier: response.identifier,
+            subtitle: response.subtitle,
+            description: response.description,
+            iconURL: url(for: response.iconURL, baseURL: baseURL),
+            headerURL: url(for: response.headerURL, baseURL: baseURL),
+            tintColor: color(from: response.tintColor),
+            website: url(for: response.website, baseURL: baseURL),
+            apps: apps
+        )
+    }
+    
+    private static func buildApp(from response: AltStoreSourceAppResponse, baseURL: URL, fallbackTint: String?) -> AltStoreSourceApp? {
+        guard let name = response.name,
+              let bundleIdentifier = response.bundleIdentifier else {
+            return nil
+        }
+        
+        let versions = buildVersions(from: response, baseURL: baseURL)
+        let latest = versions.first ?? buildLegacyVersion(from: response, baseURL: baseURL)
+        
+        return AltStoreSourceApp(
+            name: name,
+            bundleIdentifier: bundleIdentifier,
+            developerName: response.developerName,
+            subtitle: response.subtitle,
+            description: response.localizedDescription ?? response.versionDescription,
+            iconURL: url(for: response.iconURL, baseURL: baseURL),
+            tintColor: color(from: response.tintColor ?? fallbackTint),
+            screenshots: (response.screenshotURLs ?? []).compactMap { url(for: $0, baseURL: baseURL) },
+            versions: versions,
+            latestVersion: latest,
+            isBeta: response.beta ?? false
+        )
+    }
+    
+    private static func buildVersions(from response: AltStoreSourceAppResponse, baseURL: URL) -> [AltStoreSourceAppVersion] {
+        guard let versions = response.versions else { return [] }
+        return versions.compactMap { version in
+            guard let versionString = version.version,
+                  let downloadURLString = version.downloadURL,
+                  let downloadURL = url(for: downloadURLString, baseURL: baseURL) else {
+                return nil
+            }
+            return AltStoreSourceAppVersion(
+                version: versionString,
+                buildVersion: version.buildVersion,
+                releaseDate: parseDate(version.date),
+                localizedDescription: version.localizedDescription,
+                downloadURL: downloadURL,
+                size: version.size
+            )
+        }
+    }
+    
+    private static func buildLegacyVersion(from response: AltStoreSourceAppResponse, baseURL: URL) -> AltStoreSourceAppVersion? {
+        guard let versionString = response.version,
+              let downloadURLString = response.downloadURL,
+              let downloadURL = url(for: downloadURLString, baseURL: baseURL) else {
+            return nil
+        }
+        return AltStoreSourceAppVersion(
+            version: versionString,
+            buildVersion: nil,
+            releaseDate: parseDate(response.versionDate),
+            localizedDescription: response.versionDescription ?? response.localizedDescription,
+            downloadURL: downloadURL,
+            size: nil
+        )
+    }"""
+
+    replacement_loader = """        var seenIDs: [String: Int] = [:]
+        let apps = (response.apps ?? []).compactMap { appResponse -> AltStoreSourceApp? in
+            guard let rawBundleID = appResponse.bundleIdentifier else { return nil }
+            let baseID = LCSourceVersionComparator.normalizeBundleIdentifier(rawBundleID)
+            let count = (seenIDs[baseID] ?? 0) + 1
+            seenIDs[baseID] = count
+            let stableID = count == 1 ? baseID : "\\(baseID)#\\(count)"
+            return buildApp(from: appResponse, stableID: stableID, baseURL: baseURL, fallbackTint: response.tintColor)
+        }
+        return AltStoreSource(
+            name: name,
+            identifier: response.identifier,
+            subtitle: response.subtitle,
+            description: response.description,
+            iconURL: url(for: response.iconURL, baseURL: baseURL),
+            headerURL: url(for: response.headerURL, baseURL: baseURL),
+            tintColor: color(from: response.tintColor),
+            website: url(for: response.website, baseURL: baseURL),
+            apps: apps
+        )
+    }
+
+    private static func buildApp(from response: AltStoreSourceAppResponse, stableID: String, baseURL: URL, fallbackTint: String?) -> AltStoreSourceApp? {
+        guard let name = response.name,
+              let bundleIdentifier = response.bundleIdentifier else {
+            return nil
+        }
+
+        let versions = buildVersions(from: response, baseURL: baseURL)
+        let latest = versions.first ?? buildLegacyVersion(from: response, baseURL: baseURL)
+
+        return AltStoreSourceApp(
+            id: stableID,
+            name: name,
+            bundleIdentifier: bundleIdentifier,
+            developerName: response.developerName,
+            subtitle: response.subtitle,
+            description: response.localizedDescription ?? response.versionDescription,
+            iconURL: url(for: response.iconURL, baseURL: baseURL),
+            tintColor: color(from: response.tintColor ?? fallbackTint),
+            screenshots: (response.screenshotURLs ?? []).compactMap { url(for: $0, baseURL: baseURL) },
+            versions: versions,
+            latestVersion: latest,
+            isBeta: response.beta ?? false
+        )
+    }
+
+    private static func buildVersions(from response: AltStoreSourceAppResponse, baseURL: URL) -> [AltStoreSourceAppVersion] {
+        guard let versions = response.versions else { return [] }
+        return versions.enumerated().compactMap { index, version in
+            guard let versionString = version.version,
+                  let downloadURLString = version.downloadURL,
+                  let downloadURL = url(for: downloadURLString, baseURL: baseURL) else {
+                return nil
+            }
+            let fallbackBuild: String? = (index == 0 && (response.version == nil || response.version == versionString)) ? response.buildVersion : nil
+            let resolvedBuild = LCSourceFeedFlexibleValue.resolveBuildVersion(primary: version.buildVersion, secondary: fallbackBuild)
+            return AltStoreSourceAppVersion(
+                version: versionString,
+                buildVersion: resolvedBuild,
+                releaseDate: parseDate(version.date),
+                localizedDescription: version.localizedDescription,
+                downloadURL: downloadURL,
+                size: version.size
+            )
+        }
+    }
+
+    private static func buildLegacyVersion(from response: AltStoreSourceAppResponse, baseURL: URL) -> AltStoreSourceAppVersion? {
+        guard let versionString = response.version,
+              let downloadURLString = response.downloadURL,
+              let downloadURL = url(for: downloadURLString, baseURL: baseURL) else {
+            return nil
+        }
+        return AltStoreSourceAppVersion(
+            version: versionString,
+            buildVersion: response.buildVersion,
+            releaseDate: parseDate(response.versionDate),
+            localizedDescription: response.versionDescription ?? response.localizedDescription,
+            downloadURL: downloadURL,
+            size: nil
+        )
+    }"""
+
+    target_view = """struct LCSourcesView: View {
+    @StateObject private var viewModel = AltStoreSourcesViewModel()
+    @State private var errorMessage: String?
+    @State private var sourcePendingRemoval: AltStoreSourcesViewModel.SourceItem?
+    @ObservedObject public var searchContext: SearchContext = SearchContext()
+    @State private var expandedSources: Set<URL> = []
+    @State private var isManagingSources = false
+    
+    @EnvironmentObject private var sharedModel : SharedModel
+    
+    @State private var isViewAppeared = false
+    
+    var body: some View {
+        NavigationView {
+            Group {
+                if viewModel.sources.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "link.badge.plus")
+                            .font(.system(size: 48))
+                            .foregroundColor(.secondary)
+                        Text("lc.sources.empty".loc)
+                            .multilineTextAlignment(.center)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 16) {
+                            ForEach(viewModel.sources, id: \\.id) { item in
+                                let apps = filteredApps(for: item)
+                                AltStoreSourceSectionView(
+                                    item: item,
+                                    filteredApps: apps,
+                                    isFiltering: isFiltering,
+                                    isExpanded: expandedSources.contains(item.id),
+                                    onRefresh: { Task { await viewModel.refreshSource(item) } },
+                                    onInstall: install(app:),
+                                    onRemove: { sourcePendingRemoval = item },
+                                    toggleExpanded: { toggleExpansion(for: item.id) }
+                                )
+                                .padding(.horizontal)
+                                .animation(.easeInOut, value: apps.count)
+                            }
+                            
+                            if totalFilteredAppCount == 0 {
+                                VStack(spacing: 8) {
+                                    Text("lc.sources.section.noApps".loc)
+                                        .foregroundStyle(.gray)
+                                        .multilineTextAlignment(.center)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .frame(minHeight: 160, alignment: .center)
+                                .padding(.horizontal)
+                            }
+                        }
+                        .padding(.vertical)
+                    }
+                }
+            }"""
+
+    replacement_view = """struct LCSourcesView: View {
+    @StateObject private var viewModel = AltStoreSourcesViewModel()
+    @State private var errorMessage: String?
+    @State private var sourcePendingRemoval: AltStoreSourcesViewModel.SourceItem?
+    @State private var appPendingReinstall: AltStoreSourceApp?
+    @ObservedObject public var searchContext: SearchContext = SearchContext()
+    @State private var isManagingSources = false
+    @State private var installingBundleID: String?
+    @State private var installProgressVisible = false
+    @State private var installProgressPercentage: Float = 0.0
+    @State private var installObserver: NSKeyValueObservation?
+
+    @EnvironmentObject private var sharedModel: SharedModel
+    @EnvironmentObject private var downloadHelper: DownloadHelper
+
+    @State private var isViewAppeared = false
+
+    var body: some View {
+        NavigationView {
+            Group {
+                if viewModel.sources.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "link.badge.plus")
+                            .font(.system(size: 48))
+                            .foregroundColor(.secondary)
+                        Text("lc.sources.empty".loc)
+                            .multilineTextAlignment(.center)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 16) {
+                            ForEach(viewModel.sources, id: \\.id) { item in
+                                let apps = filteredApps(for: item)
+                                AltStoreSourceSectionView(
+                                    item: item,
+                                    filteredApps: apps,
+                                    isFiltering: isFiltering,
+                                    isExpanded: viewModel.isSourceExpanded(item.url),
+                                    installStateProvider: { viewModel.installState(for: $0) },
+                                    installingBundleID: installingBundleID,
+                                    onRefresh: { Task { await viewModel.refreshSource(item) } },
+                                    onInstall: handleAppAction(app:),
+                                    onRemove: { sourcePendingRemoval = item },
+                                    toggleExpanded: { toggleExpansion(for: item.url) }
+                                )
+                                .padding(.horizontal)
+                                .animation(.easeInOut, value: apps.count)
+                            }
+
+                            if totalFilteredAppCount == 0 {
+                                VStack(spacing: 8) {
+                                    Text("lc.sources.section.noApps".loc)
+                                        .foregroundStyle(.gray)
+                                        .multilineTextAlignment(.center)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .frame(minHeight: 160, alignment: .center)
+                                .padding(.horizontal)
+                            }
+                        }
+                        .padding(.vertical)
+                    }
+                    .refreshable {
+                        await viewModel.refreshAllSources()
+                    }
+                }
+            }
+            .navigationBarProgressBar(show: $installProgressVisible, progress: $installProgressPercentage)"""
+
+    target_lifecycle = """        .onAppear {
+            if sharedModel.selectedTab == .sources {
+                viewModel.loadSourcesIfNeeded()
+            }
+            expandedSources = []
+            if !isViewAppeared {
+                guard sharedModel.selectedTab == .sources, let link = sharedModel.deepLink else { return }
+                sharedModel.deepLink = nil
+                handleURL(url: link)
+                isViewAppeared = true
+            }
+        }
+        .onChange(of: sharedModel.selectedTab) { tab in
+            if tab == .sources {
+                viewModel.loadSourcesIfNeeded()
+            }
+        }
+        .onChange(of: viewModel.sources) { newSources in
+            let newSet = Set(newSources.map { $0.id })
+            expandedSources = expandedSources.intersection(newSet)
+        }
+        .onChange(of: sharedModel.deepLink) { link in
+            guard sharedModel.selectedTab == .sources, let link else { return }
+            sharedModel.deepLink = nil
+            handleURL(url: link)
+        }"""
+
+    replacement_lifecycle = """        .alert(
+            appPendingReinstall.map { "lc.sources.reinstall.title %@".localizeWithFormat($0.name) } ?? "",
+            isPresented: Binding<Bool>(
+                get: { appPendingReinstall != nil },
+                set: { if !$0 { appPendingReinstall = nil } }
+            )
+        ) {
+            Button("lc.sources.reinstall.confirm".loc) {
+                if let target = appPendingReinstall {
+                    appPendingReinstall = nil
+                    Task { await performSourceInstall(app: target, silentOverwrite: true) }
+                }
+            }
+            Button("lc.common.cancel".loc, role: .cancel) {
+                appPendingReinstall = nil
+            }
+        } message: {
+            if let target = appPendingReinstall {
+                let versionDisplay: String = {
+                    switch viewModel.installState(for: target) {
+                    case let .installed(ver, build), let .updateAvailable(ver, build):
+                        if let build, !build.isEmpty { return "\\(ver) (\\(build))" }
+                        return ver
+                    case .notInstalled:
+                        return target.latestVersion?.version ?? ""
+                    }
+                }()
+                Text("lc.sources.reinstall.message %@".localizeWithFormat(versionDisplay))
+            }
+        }
+        .onAppear {
+            viewModel.refreshInstalledApps(sharedModel: sharedModel)
+            if sharedModel.selectedTab == .sources {
+                viewModel.loadSourcesIfNeeded()
+            }
+            if !isViewAppeared {
+                guard sharedModel.selectedTab == .sources, let link = sharedModel.deepLink else { return }
+                sharedModel.deepLink = nil
+                handleURL(url: link)
+                isViewAppeared = true
+            }
+        }
+        .onForeground {
+            viewModel.refreshInstalledApps(sharedModel: sharedModel)
+        }
+        .onChange(of: sharedModel.selectedTab) { tab in
+            if tab == .sources {
+                viewModel.loadSourcesIfNeeded()
+            }
+        }
+        .onChange(of: sharedModel.apps) { _ in
+            viewModel.refreshInstalledApps(sharedModel: sharedModel)
+        }
+        .onChange(of: sharedModel.hiddenApps) { _ in
+            viewModel.refreshInstalledApps(sharedModel: sharedModel)
+        }
+        .onChange(of: sharedModel.deepLink) { link in
+            guard sharedModel.selectedTab == .sources, let link else { return }
+            sharedModel.deepLink = nil
+            handleURL(url: link)
+        }"""
+
+    target_actions = """    @MainActor
+    private func install(app: AltStoreSourceApp) {
+        guard let downloadURL = app.latestVersion?.downloadURL else {
+            errorMessage = "lc.sources.error.missingDownload".loc
+            return
+        }
+        withAnimation {
+            DataManager.shared.model.selectedTab = .apps
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            NotificationCenter.default.post(name: NSNotification.InstallAppNotification, object: ["url": downloadURL])
+        }
+
+
+    }
+    
+    private func toggleExpansion(for id: URL) {
+        withAnimation(.easeInOut) {
+            if expandedSources.contains(id) {
+                expandedSources.remove(id)
+            } else {
+                expandedSources.insert(id)
+            }
+        }
+    }"""
+
+    replacement_actions = """    @MainActor
+    private func handleAppAction(app: AltStoreSourceApp) {
+        guard installingBundleID == nil && !sharedModel.isInstallingApp else {
+            errorMessage = "lc.sources.installInProgress".loc
+            return
+        }
+        guard app.latestVersion?.downloadURL != nil else {
+            errorMessage = "lc.sources.error.missingDownload".loc
+            return
+        }
+        switch viewModel.installState(for: app) {
+        case .notInstalled:
+            Task { await performSourceInstall(app: app, silentOverwrite: false) }
+        case .updateAvailable:
+            Task { await performSourceInstall(app: app, silentOverwrite: true) }
+        case .installed:
+            appPendingReinstall = app
+        }
+    }
+
+    @MainActor
+    private func performSourceInstall(app: AltStoreSourceApp, silentOverwrite: Bool) async {
+        guard sharedModel.multiLCStatus != 2 else {
+            errorMessage = "lc.appList.manageInPrimaryTip".loc
+            return
+        }
+        guard !sharedModel.isInstallingApp && installingBundleID == nil else {
+            errorMessage = "lc.sources.installInProgress".loc
+            return
+        }
+        guard let downloadURL = app.latestVersion?.downloadURL else {
+            errorMessage = "lc.sources.error.missingDownload".loc
+            return
+        }
+
+        let targetKey = LCSourceVersionComparator.normalizeBundleIdentifier(app.bundleIdentifier)
+        if let existing = (sharedModel.apps + sharedModel.hiddenApps).first(where: {
+            !$0.isBuiltInSideStore && LCSourceVersionComparator.normalizeBundleIdentifier($0.appInfo.bundleIdentifier()) == targetKey
+        }) {
+            if existing.isAppRunning {
+                errorMessage = "lc.container.inUse".loc
+                return
+            }
+            if #available(iOS 16.0, *) {
+                for folderName in existing.ownedDataFolderNames() {
+                    if MultitaskManager.isUsing(container: folderName) {
+                        errorMessage = "lc.container.inUse".loc
+                        return
+                    }
+                }
+            }
+            for container in existing.appInfo.containers {
+                if container.storageBookMark != nil || container.folderName.isEmpty {
+                    continue
+                }
+                if let runningLC = LCSharedUtils.getContainerUsingLCScheme(withFolderName: container.folderName) {
+                    errorMessage = String.localizedStringWithFormat("lc.appSettings.appOpenInOtherLc %@ %@".loc, runningLC, runningLC)
+                    return
+                }
+            }
+        }
+
+        sharedModel.isInstallingApp = true
+        installingBundleID = targetKey
+        installProgressVisible = true
+        installProgressPercentage = 0.0
+        defer {
+            sharedModel.isInstallingApp = false
+            installingBundleID = nil
+            installProgressVisible = false
+            installObserver = nil
+            viewModel.refreshInstalledApps(sharedModel: sharedModel)
+        }
+
+        let fm = FileManager.default
+        let tempIpaURL = fm.temporaryDirectory.appendingPathComponent("LCSource-\\(UUID().uuidString).ipa")
+        defer {
+            try? fm.removeItem(at: tempIpaURL)
+        }
+
+        do {
+            let sourceFileURL: URL
+            if downloadURL.isFileURL {
+                sourceFileURL = downloadURL
+            } else {
+                try await downloadHelper.download(url: downloadURL, to: tempIpaURL)
+                if downloadHelper.cancelled {
+                    return
+                }
+                sourceFileURL = tempIpaURL
+            }
+
+            let installProgress = Progress.discreteProgress(totalUnitCount: 100)
+            installObserver = installProgress.observe(\\.fractionCompleted) { p, _ in
+                DispatchQueue.main.async {
+                    self.installProgressPercentage = Float(p.fractionCompleted)
+                }
+            }
+            if let nonFatalSignWarning = try await LCSourceAppInstaller.installIpa(
+                at: sourceFileURL,
+                sharedModel: sharedModel,
+                progress: installProgress,
+                silentOverwrite: silentOverwrite
+            ) {
+                errorMessage = nonFatalSignWarning
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func toggleExpansion(for url: URL) {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            viewModel.toggleExpansion(for: url)
+        }
+    }"""
+
+    target_section_and_banner = """private struct AltStoreSourceSectionView: View {
+    let item: AltStoreSourcesViewModel.SourceItem
+    let filteredApps: [AltStoreSourceApp]
+    let isFiltering: Bool
+    let isExpanded: Bool
+    let onRefresh: () -> Void
+    let onInstall: (AltStoreSourceApp) -> Void
+    let onRemove: () -> Void
+    let toggleExpanded: () -> Void
+    
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 12) {
+                Button(action: toggleExpanded) {
+                    HStack(spacing: 10) {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .foregroundStyle(.secondary)
+                        SourceIconView(url: item.primaryIconURL)
+                            .frame(width: 36, height: 36)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        Text(item.source?.name ?? item.displayName)
+                            .font(.system(.title2).bold())
+                    }
+                }
+                .buttonStyle(.plain)
+                Spacer()
+                if item.isLoading {
+                    ProgressView()
+                } else {
+                    Menu {
+                        Button("lc.sources.refresh".loc, systemImage: "arrow.clockwise", action: onRefresh)
+                        Button("lc.sources.removeSource".loc, systemImage: "trash", role: .destructive, action: onRemove)
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .imageScale(.large)
+                            .foregroundColor(.secondary)
+                    }
+                }
+            }
+            
+            if let subtitle = item.source?.subtitle, !subtitle.isEmpty {
+                Text(subtitle)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } else if item.source == nil, let host = item.url.host {
+                Text(host)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            
+            if let error = item.error {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("lc.sources.section.error".loc)
+                        .font(.subheadline)
+                        .bold()
+                    Text(error)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Button("lc.sources.refresh".loc, action: onRefresh)
+                        .font(.footnote)
+                }
+                .padding()
+                .background(
+                    RoundedRectangle(cornerRadius: 18)
+                        .fill(Color(uiColor: UIColor.secondarySystemBackground))
+                )
+            } else if let source = item.source, isExpanded || isFiltering {
+                VStack(spacing: 12) {
+                    ForEach(filteredApps[0..<min(50, filteredApps.count)]) { app in
+                        LCSourceAppBanner(app: app, source: source, installAction: onInstall)
+                    }
+                    if filteredApps.isEmpty {
+                        if source.apps.isEmpty || isFiltering {
+                            Text("lc.sources.section.noApps".loc)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    } else if filteredApps.count > 50 {
+                        Text("lc.sources.section.tooManyApps".loc)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            } else if item.isLoading {
+                ProgressView("lc.sources.loading".loc)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+}
+
+private struct LCSourceAppBanner: View {
+    let app: AltStoreSourceApp
+    let source: AltStoreSource
+    let installAction: (AltStoreSourceApp) -> Void
+    
+    @AppStorage("dynamicColors") private var dynamicColors = true
+    @Environment(\\.colorScheme) var colorScheme
+    
+    private var primaryColor: Color {
+        guard dynamicColors else { return Color("FontColor") }
+        return app.tintColor ?? source.tintColor ?? Color("FontColor")
+    }
+    
+    private var textColor: Color {
+        _ = colorScheme == .dark // trigger refresh
+        let color = dynamicColors ? primaryColor : Color("FontColor")
+        return color.readableTextColor()
+    }
+    
+    private var backgroundColor: Color {
+        dynamicColors ? primaryColor.opacity(0.5) : Color("AppBannerBG")
+    }
+    
+    private var metadataText: String {
+        guard let latest = app.latestVersion else {
+            return app.bundleIdentifier
+        }
+        if let build = latest.buildVersion, !build.isEmpty {
+            return "\\(latest.version) (\\(build)) • \\(app.bundleIdentifier)"
+        }
+        return "\\(latest.version) • \\(app.bundleIdentifier)"
+    }
+    
+    private var subtitleText: String {
+        if let subtitle = app.subtitle, !subtitle.isEmpty {
+            return subtitle
+        }
+        if let developer = app.developerName, !developer.isEmpty {
+            return developer
+        }
+        return ""
+    }
+    
+    var body: some View {
+        HStack {
+            HStack(alignment: .center, spacing: 12) {
+                SourceIconView(url: app.iconURL)
+                    .frame(width: 60, height: 60)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Text(app.name)
+                            .font(.system(size: 16)).bold()
+                        if app.isBeta {
+                            Text("lc.sources.badge.beta".loc.uppercased())
+                                .font(.system(size: 9, weight: .heavy))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(Capsule().fill(Color.orange))
+                        }
+                    }
+                    Text(metadataText)
+                        .font(.system(size: 12))
+                        .foregroundColor(textColor)
+                        .lineLimit(1)
+                    if !subtitleText.isEmpty {
+                        Text(subtitleText)
+                            .font(.system(size: 11))
+                            .foregroundColor(textColor)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            .allowsHitTesting(false)
+            Spacer()
+            Button {
+                installAction(app)
+            } label: {
+                Text("lc.common.install".loc)
+                    .bold()
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                    .frame(height: 32)
+                    .minimumScaleFactor(0.1)
+            }
+            .buttonStyle(BasicButtonStyle())
+            .padding()
+            .frame(idealWidth: 70)
+            .frame(height: 32)
+            .fixedSize()
+            .background(
+                Capsule().fill(dynamicColors ? primaryColor : Color("FontColor"))
+            )
+            .clipShape(Capsule())
+        }
+        .padding()
+        .frame(height: 88)
+        .background {
+            RoundedRectangle(cornerSize: CGSize(width: 22, height: 22))
+                .fill(backgroundColor)
+        }
+    }
+}"""
+
+    replacement_section_and_banner = """private struct AltStoreSourceSectionView: View {
+    let item: AltStoreSourcesViewModel.SourceItem
+    let filteredApps: [AltStoreSourceApp]
+    let isFiltering: Bool
+    let isExpanded: Bool
+    let installStateProvider: (AltStoreSourceApp) -> LCSourceInstallState
+    let installingBundleID: String?
+    let onRefresh: () -> Void
+    let onInstall: (AltStoreSourceApp) -> Void
+    let onRemove: () -> Void
+    let toggleExpanded: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 12) {
+                Button(action: toggleExpanded) {
+                    HStack(spacing: 10) {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .foregroundStyle(.secondary)
+                        SourceIconView(url: item.primaryIconURL)
+                            .frame(width: 36, height: 36)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        Text(item.source?.name ?? item.displayName)
+                            .font(.system(.title2).bold())
+                    }
+                }
+                .buttonStyle(.plain)
+                Spacer()
+                if item.isLoading {
+                    ProgressView()
+                } else {
+                    Menu {
+                        Button("lc.sources.refresh".loc, systemImage: "arrow.clockwise", action: onRefresh)
+                        Button("lc.sources.removeSource".loc, systemImage: "trash", role: .destructive, action: onRemove)
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .imageScale(.large)
+                            .foregroundColor(.secondary)
+                    }
+                }
+            }
+
+            if let subtitle = item.source?.subtitle, !subtitle.isEmpty {
+                Text(subtitle)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } else if item.source == nil, let host = item.url.host {
+                Text(host)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+
+            if let error = item.error {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("lc.sources.section.error".loc)
+                        .font(.subheadline)
+                        .bold()
+                    Text(error)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Button("lc.sources.refresh".loc, action: onRefresh)
+                        .font(.footnote)
+                }
+                .padding()
+                .background(
+                    RoundedRectangle(cornerRadius: 18)
+                        .fill(Color(uiColor: UIColor.secondarySystemBackground))
+                )
+            }
+
+            if let source = item.source, isExpanded || isFiltering {
+                VStack(spacing: 12) {
+                    ForEach(Array(filteredApps.prefix(50))) { app in
+                        let normalizedID = LCSourceVersionComparator.normalizeBundleIdentifier(app.bundleIdentifier)
+                        LCSourceAppBanner(
+                            app: app,
+                            source: source,
+                            installState: installStateProvider(app),
+                            isInstalling: installingBundleID == normalizedID,
+                            installAction: onInstall
+                        )
+                    }
+                    if filteredApps.isEmpty {
+                        if source.apps.isEmpty || isFiltering {
+                            Text("lc.sources.section.noApps".loc)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    } else if filteredApps.count > 50 {
+                        Text("lc.sources.section.tooManyApps".loc)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            } else if item.source == nil && item.isLoading {
+                ProgressView("lc.sources.loading".loc)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+}
+
+private struct LCSourceAppBanner: View {
+    let app: AltStoreSourceApp
+    let source: AltStoreSource
+    let installState: LCSourceInstallState
+    let isInstalling: Bool
+    let installAction: (AltStoreSourceApp) -> Void
+
+    @AppStorage("dynamicColors") private var dynamicColors = true
+    @Environment(\\.colorScheme) var colorScheme
+
+    private var primaryColor: Color {
+        guard dynamicColors else { return Color("FontColor") }
+        return app.tintColor ?? source.tintColor ?? Color("FontColor")
+    }
+
+    private var textColor: Color {
+        _ = colorScheme == .dark
+        let color = dynamicColors ? primaryColor : Color("FontColor")
+        return color.readableTextColor()
+    }
+
+    private var backgroundColor: Color {
+        dynamicColors ? primaryColor.opacity(0.5) : Color("AppBannerBG")
+    }
+
+    private var remoteVersionText: String {
+        guard let latest = app.latestVersion else { return "" }
+        if let build = latest.buildVersion, !build.isEmpty {
+            return "\\(latest.version) (\\(build))"
+        }
+        return latest.version
+    }
+
+    private var metadataText: String {
+        let remoteText = remoteVersionText
+        guard !remoteText.isEmpty else {
+            return app.bundleIdentifier
+        }
+        if case let .updateAvailable(instVer, instBuild) = installState {
+            let instText: String = {
+                if let instBuild, !instBuild.isEmpty {
+                    return "\\(instVer) (\\(instBuild))"
+                }
+                return instVer
+            }()
+            return "\\(instText) → \\(remoteText) • \\(app.bundleIdentifier)"
+        }
+        return "\\(remoteText) • \\(app.bundleIdentifier)"
+    }
+
+    private var subtitleText: String {
+        if let subtitle = app.subtitle, !subtitle.isEmpty {
+            return subtitle
+        }
+        if let developer = app.developerName, !developer.isEmpty {
+            return developer
+        }
+        return ""
+    }
+
+    private var buttonTitle: String {
+        switch installState {
+        case .notInstalled:
+            return "lc.common.install".loc
+        case .updateAvailable:
+            return "lc.sources.action.update".loc
+        case .installed:
+            return "lc.sources.status.installed".loc
+        }
+    }
+
+    private var buttonFillColor: Color {
+        switch installState {
+        case .installed:
+            return Color(red: 0x1C / 255.0, green: 0x26 / 255.0, blue: 0x21 / 255.0)
+        case .updateAvailable:
+            return Color(red: 0x00 / 255.0, green: 0xDC / 255.0, blue: 0x82 / 255.0)
+        case .notInstalled:
+            return dynamicColors ? primaryColor : Color("FontColor")
+        }
+    }
+
+    private var buttonTextColor: Color {
+        switch installState {
+        case .installed:
+            return Color(red: 0xA8 / 255.0, green: 0xBD / 255.0, blue: 0xB2 / 255.0)
+        case .updateAvailable:
+            return Color(red: 0x04 / 255.0, green: 0x12 / 255.0, blue: 0x0B / 255.0)
+        case .notInstalled:
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            if UIColor(buttonFillColor).getRed(&r, green: &g, blue: &b, alpha: &a) {
+                let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                if lum > 0.52 {
+                    return Color(red: 0x04 / 255.0, green: 0x12 / 255.0, blue: 0x0B / 255.0)
+                }
+            }
+            return .white
+        }
+    }
+
+    private var buttonBorderColor: Color {
+        switch installState {
+        case .installed:
+            return Color.white.opacity(0.08)
+        case .updateAvailable:
+            return Color.white.opacity(0.28)
+        case .notInstalled:
+            return Color.white.opacity(0.14)
+        }
+    }
+
+    var body: some View {
+        HStack {
+            HStack(alignment: .center, spacing: 12) {
+                SourceIconView(url: app.iconURL)
+                    .frame(width: 60, height: 60)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Text(app.name)
+                            .font(.system(size: 16)).bold()
+                        if app.isBeta {
+                            Text("lc.sources.badge.beta".loc.uppercased())
+                                .font(.system(size: 9, weight: .heavy))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(Capsule().fill(Color.orange))
+                        }
+                    }
+                    Text(metadataText)
+                        .font(.system(size: 12))
+                        .foregroundColor(textColor)
+                        .lineLimit(1)
+                    if !subtitleText.isEmpty {
+                        Text(subtitleText)
+                            .font(.system(size: 11))
+                            .foregroundColor(textColor)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            .allowsHitTesting(false)
+            Spacer()
+            Button {
+                installAction(app)
+            } label: {
+                Group {
+                    if isInstalling {
+                        ProgressView()
+                            .tint(buttonTextColor)
+                    } else {
+                        Text(buttonTitle)
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundColor(buttonTextColor)
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .frame(minWidth: 72, minHeight: 32)
+            }
+            .buttonStyle(BasicButtonStyle())
+            .disabled(isInstalling)
+            .fixedSize(horizontal: true, vertical: false)
+            .background(
+                Capsule().fill(buttonFillColor)
+            )
+            .overlay(
+                Capsule().strokeBorder(buttonBorderColor, lineWidth: 0.8)
+            )
+            .clipShape(Capsule())
+        }
+        .padding()
+        .frame(height: 88)
+        .background {
+            RoundedRectangle(cornerSize: CGSize(width: 22, height: 22))
+                .fill(backgroundColor)
+        }
+    }
+}
+
+@MainActor
+private enum LCSourceAppInstaller {
+    nonisolated static func decompress(_ path: String, _ destination: String, _ progress: Progress) async -> Int32 {
+        extract(path, destination, progress)
+    }
+
+    static func installIpa(
+        at url: URL,
+        sharedModel: SharedModel,
+        progress installProgress: Progress,
+        silentOverwrite: Bool
+    ) async throws -> String? {
+        let fm = FileManager.default
+        let extractRoot = fm.temporaryDirectory.appendingPathComponent("LCSourceExtract-\\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: extractRoot, withIntermediateDirectories: true)
+        defer {
+            try? fm.removeItem(at: extractRoot)
+        }
+
+        let decompressProgress = Progress.discreteProgress(totalUnitCount: 100)
+        installProgress.addChild(decompressProgress, withPendingUnitCount: 80)
+
+        guard await decompress(url.path, extractRoot.path, decompressProgress) == 0 else {
+            throw "lc.appList.urlFileIsNotIpaError".loc
+        }
+
+        let payloadPath = extractRoot.appendingPathComponent("Payload")
+        guard fm.fileExists(atPath: payloadPath.path) else {
+            throw "lc.appList.bundleNotFondError".loc
+        }
+        let payloadContents = try fm.contentsOfDirectory(atPath: payloadPath.path)
+        guard let appBundleName = payloadContents.first(where: { $0.hasSuffix(".app") }) else {
+            throw "lc.appList.bundleNotFondError".loc
+        }
+
+        let appFolderPath = payloadPath.appendingPathComponent(appBundleName)
+        guard let newAppInfo = LCAppInfo(bundlePath: appFolderPath.path) else {
+            throw "lc.appList.infoPlistCannotReadError".loc
+        }
+
+        let newBundleId = (newAppInfo.bundleIdentifier() ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let newBundleIdLower = LCSourceVersionComparator.normalizeBundleIdentifier(newBundleId)
+        guard !newBundleIdLower.isEmpty && newBundleIdLower != "unknown" else {
+            throw "lc.appList.infoPlistCannotReadError".loc
+        }
+
+        func bundleIdentifiers(at folder: URL) -> Set<String> {
+            var ids = Set<String>()
+            if let info = NSDictionary(contentsOf: folder.appendingPathComponent("Info.plist")) as? [String: Any] {
+                if let id = info["CFBundleIdentifier"] as? String, !id.isEmpty {
+                    ids.insert(LCSourceVersionComparator.normalizeBundleIdentifier(id))
+                }
+                if let id = info["LCBundleIdentifier"] as? String, !id.isEmpty {
+                    ids.insert(LCSourceVersionComparator.normalizeBundleIdentifier(id))
+                }
+            }
+            if let info = NSDictionary(contentsOf: folder.appendingPathComponent("LCAppInfo.plist")) as? [String: Any] {
+                if let id = info["LCOrignalBundleIdentifier"] as? String, !id.isEmpty {
+                    ids.insert(LCSourceVersionComparator.normalizeBundleIdentifier(id))
+                }
+            }
+            return ids
+        }
+
+        var appRelativePath = "\\(newBundleId.sanitizeNonACSII()).app"
+        var outputFolder = LCPath.bundlePath.appendingPathComponent(appRelativePath)
+        var appToReplace: LCAppModel? = nil
+        var upgradeFinalURL: URL? = nil
+        var upgradeStagingURL: URL? = nil
+
+        let memoryHits = (sharedModel.apps + sharedModel.hiddenApps).filter { app in
+            if app.isBuiltInSideStore {
+                return false
+            }
+            return LCSourceVersionComparator.normalizeBundleIdentifier(app.appInfo.bundleIdentifier()) == newBundleIdLower
+        }
+        var matchedModel = memoryHits.first(where: { $0.uiIsShared || $0.appInfo.isShared }) ?? memoryHits.first
+        var matchedShared = false
+        var matchedRelative = appRelativePath
+        var matchedFolder: URL? = nil
+
+        if let model = matchedModel {
+            matchedShared = model.uiIsShared || model.appInfo.isShared
+            matchedRelative = model.appInfo.relativeBundlePath ?? appRelativePath
+            let base = matchedShared ? LCPath.lcGroupBundlePath : LCPath.bundlePath
+            matchedFolder = base.appendingPathComponent(matchedRelative)
+        } else {
+            let roots: [(URL, Bool)] = [(LCPath.lcGroupBundlePath, true), (LCPath.bundlePath, false)]
+            scanRoots: for (base, shared) in roots {
+                guard let names = try? fm.contentsOfDirectory(atPath: base.path) else {
+                    continue
+                }
+                for name in names where name.hasSuffix(".app") {
+                    let folder = base.appendingPathComponent(name)
+                    if bundleIdentifiers(at: folder).contains(newBundleIdLower) {
+                        matchedShared = shared
+                        matchedRelative = name
+                        matchedFolder = folder
+                        break scanRoots
+                    }
+                }
+            }
+        }
+
+        let needsHiddenAuth: Bool = {
+            if let model = matchedModel {
+                return model.uiIsHidden || model.appInfo.isHidden
+            }
+            if let folder = matchedFolder,
+               let info = NSDictionary(contentsOf: folder.appendingPathComponent("LCAppInfo.plist")) as? [String: Any],
+               (info["isHidden"] as? Bool) == true {
+                return true
+            }
+            return false
+        }()
+        if needsHiddenAuth && !sharedModel.isHiddenAppUnlocked {
+            if !(try await LCUtils.authenticateUser()) {
+                return nil
+            }
+        }
+
+        let stageRoot = fm.temporaryDirectory.appendingPathComponent("LCSourceUpgrade-\\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? fm.removeItem(at: stageRoot)
+        }
+
+        if matchedModel != nil || matchedFolder != nil {
+            if let model = matchedModel {
+                if model.isAppRunning {
+                    throw "lc.container.inUse".loc
+                }
+                if #available(iOS 16.0, *) {
+                    for folderName in model.ownedDataFolderNames() {
+                        if MultitaskManager.isUsing(container: folderName) {
+                            throw "lc.container.inUse".loc
+                        }
+                    }
+                }
+                for container in model.appInfo.containers {
+                    if container.storageBookMark != nil || container.folderName.isEmpty {
+                        continue
+                    }
+                    if let runningLC = LCSharedUtils.getContainerUsingLCScheme(withFolderName: container.folderName) {
+                        throw String.localizedStringWithFormat("lc.appSettings.appOpenInOtherLc %@ %@".loc, runningLC, runningLC)
+                    }
+                }
+            }
+
+            if !silentOverwrite {
+                let oldName = matchedModel?.displayName ?? (newAppInfo.displayName() ?? newBundleId)
+                let oldVersion = matchedModel?.version ?? "Unknown"
+                let newVersion = newAppInfo.version() ?? "Unknown"
+                let title = String.localizedStringWithFormat("lc.appUpgrade.detectedTitle %@".loc, oldName)
+                let message = String.localizedStringWithFormat("lc.appUpgrade.message %@ %@".loc, oldVersion, newVersion)
+                let confirmed: Bool = await withUnsafeContinuation { continuation in
+                    guard let presenter = LCAppDeletionPresenter.topViewController() else {
+                        continuation.resume(returning: false)
+                        return
+                    }
+                    var resumed = false
+                    let finish: (Bool) -> Void = { val in
+                        if resumed { return }
+                        resumed = true
+                        continuation.resume(returning: val)
+                    }
+                    let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+                    alert.addAction(UIAlertAction(title: "lc.appUpgrade.overwrite".loc, style: .default) { _ in finish(true) })
+                    alert.addAction(UIAlertAction(title: "lc.common.cancel".loc, style: .cancel) { _ in finish(false) })
+                    presenter.present(alert, animated: true)
+                }
+                guard confirmed else { return nil }
+            }
+
+            if matchedModel == nil, let folder = matchedFolder,
+               let existingInfo = LCAppInfo(bundlePath: folder.path) {
+                existingInfo.relativeBundlePath = matchedRelative
+                existingInfo.isShared = matchedShared
+                let delegate = sharedModel.apps.first(where: { $0.delegate != nil })?.delegate
+                    ?? sharedModel.hiddenApps.first(where: { $0.delegate != nil })?.delegate
+                matchedModel = LCAppModel(appInfo: existingInfo, delegate: delegate)
+            }
+
+            appToReplace = matchedModel
+            appRelativePath = matchedRelative
+            let finalParent = matchedShared ? LCPath.lcGroupBundlePath : LCPath.bundlePath
+            try fm.createDirectory(at: finalParent, withIntermediateDirectories: true)
+            upgradeFinalURL = finalParent.appendingPathComponent(matchedRelative)
+            try fm.createDirectory(at: stageRoot, withIntermediateDirectories: true)
+            outputFolder = stageRoot.appendingPathComponent(matchedRelative)
+            upgradeStagingURL = outputFolder
+        } else {
+            try fm.createDirectory(at: LCPath.bundlePath, withIntermediateDirectories: true)
+            if fm.fileExists(atPath: outputFolder.path) {
+                appRelativePath = "\\(newBundleId.sanitizeNonACSII())_\\(Int(CFAbsoluteTimeGetCurrent())).app"
+                outputFolder = LCPath.bundlePath.appendingPathComponent(appRelativePath)
+            }
+        }
+
+        try fm.moveItem(at: appFolderPath, to: outputFolder)
+        guard let finalNewApp = LCAppInfo(bundlePath: outputFolder.path) else {
+            throw "lc.appList.appInfoInitError".loc
+        }
+        finalNewApp.relativeBundlePath = appRelativePath
+
+        var signError: String? = nil
+        var signSuccess = false
+        let shouldSkipSign = (appToReplace?.uiDontSign ?? false) || LCUtils.appGroupUserDefault.bool(forKey: "LCDontSignApp")
+        await withUnsafeContinuation { (c: UnsafeContinuation<Void, Never>) in
+            if shouldSkipSign {
+                finalNewApp.dontSign = true
+            }
+            finalNewApp.patchExecAndSignIfNeed(completionHandler: { success, error in
+                signError = error
+                signSuccess = success
+                c.resume()
+            }, progressHandler: { signProgress in
+                if let signProgress {
+                    installProgress.addChild(signProgress, withPendingUnitCount: 20)
+                }
+            }, forceSign: false)
+        }
+
+        var nonFatalWarning: String? = nil
+        if let signError {
+            if signSuccess {
+                nonFatalWarning = "\\("lc.appList.signSuccessWithError".loc)\\n\\n\\(signError)"
+            } else {
+                nonFatalWarning = signError.loc
+            }
+        }
+
+        if let appToReplace {
+            LCAppModel.copy(fromApp: appToReplace, toAppInfo: finalNewApp)
+            finalNewApp.isShared = matchedShared
+            finalNewApp.remark = appToReplace.appInfo.remark
+        } else {
+            finalNewApp.spoofSDKVersion = true
+        }
+        finalNewApp.installationDate = Date.now
+
+        if let finalURL = upgradeFinalURL, let stagingURL = upgradeStagingURL {
+            let backupURL = finalURL.appendingPathExtension("lc-backup")
+            if fm.fileExists(atPath: backupURL.path) {
+                try fm.removeItem(at: backupURL)
+            }
+            if fm.fileExists(atPath: finalURL.path) {
+                try fm.moveItem(at: finalURL, to: backupURL)
+            }
+            do {
+                try fm.moveItem(at: stagingURL, to: finalURL)
+                try? fm.removeItem(at: backupURL)
+            } catch {
+                if fm.fileExists(atPath: backupURL.path) && !fm.fileExists(atPath: finalURL.path) {
+                    try? fm.moveItem(at: backupURL, to: finalURL)
+                }
+                throw String.localizedStringWithFormat("lc.appUpgrade.failed %@".loc, error.localizedDescription)
+            }
+            finalNewApp.setBundlePath(finalURL.path)
+            finalNewApp.relativeBundlePath = finalURL.lastPathComponent
+            finalNewApp.isShared = matchedShared
+            finalNewApp.clearIconCache()
+            finalNewApp.save()
+            NSLog("[LC] Source overwrite upgrade \\(finalURL.lastPathComponent)")
+        }
+
+        let delegate = appToReplace?.delegate
+            ?? sharedModel.apps.first(where: { $0.delegate != nil })?.delegate
+            ?? sharedModel.hiddenApps.first(where: { $0.delegate != nil })?.delegate
+
+        if let appToReplace {
+            let newAppModel = LCAppModel(appInfo: finalNewApp, delegate: delegate)
+            let alreadyShared = appToReplace.uiIsShared || appToReplace.appInfo.isShared || newAppModel.uiIsShared || newAppModel.appInfo.isShared
+            if !alreadyShared,
+               sharedModel.multiLCStatus != 2,
+               LCUtils.isAutoConvertToSharedAppEnabled,
+               LCUtils.canUseSharedApps,
+               !newAppModel.isBuiltInSideStore {
+                do {
+                    try newAppModel.convertToSharedApp(sharedModel: sharedModel)
+                } catch {
+                    NSLog("[LC] Auto-convert to shared app failed for \\(finalNewApp.relativeBundlePath ?? "unknown"), keeping as private app: \\(error.localizedDescription)")
+                }
+            }
+            if appToReplace.uiIsHidden {
+                if let idx = sharedModel.hiddenApps.firstIndex(where: { $0 == appToReplace }) {
+                    sharedModel.hiddenApps[idx] = newAppModel
+                } else {
+                    sharedModel.hiddenApps.removeAll { $0 == appToReplace }
+                    sharedModel.hiddenApps.append(newAppModel)
+                }
+            } else {
+                if let idx = sharedModel.apps.firstIndex(where: { $0 == appToReplace }) {
+                    sharedModel.apps[idx] = newAppModel
+                } else {
+                    sharedModel.apps.removeAll { $0 == appToReplace }
+                    sharedModel.apps.append(newAppModel)
+                }
+            }
+            if !newAppModel.uiIsHidden,
+               let urlSchemes = finalNewApp.urlSchemes() as? [Any],
+               !urlSchemes.isEmpty,
+               let sharedDefaults = UserDefaults.lcShared() {
+                sharedDefaults.mutableArrayValue(forKey: "LCGuestURLSchemes").addObjects(from: urlSchemes)
+            }
+        } else {
+            let newAppModel = LCAppModel(appInfo: finalNewApp, delegate: delegate)
+            if sharedModel.multiLCStatus != 2,
+               LCUtils.isAutoConvertToSharedAppEnabled,
+               LCUtils.canUseSharedApps,
+               !newAppModel.isBuiltInSideStore,
+               !newAppModel.uiIsShared {
+                do {
+                    try newAppModel.convertToSharedApp(sharedModel: sharedModel)
+                } catch {
+                    NSLog("[LC] Auto-convert to shared app failed for \\(finalNewApp.relativeBundlePath ?? "unknown"), keeping as private app: \\(error.localizedDescription)")
+                }
+            }
+            sharedModel.apps.append(newAppModel)
+            if let urlSchemes = finalNewApp.urlSchemes() as? [Any],
+               !urlSchemes.isEmpty,
+               let sharedDefaults = UserDefaults.lcShared() {
+                sharedDefaults.mutableArrayValue(forKey: "LCGuestURLSchemes").addObjects(from: urlSchemes)
+            }
+        }
+
+        return nonFatalWarning
+    }
+}"""
+
+    patch_file(
+        path,
+        [
+            (target_models, replacement_models),
+            (target_responses, replacement_responses),
+            (target_vm, replacement_vm),
+            (target_loader, replacement_loader),
+            (target_view, replacement_view),
+            (target_lifecycle, replacement_lifecycle),
+            (target_actions, replacement_actions),
+            (target_section_and_banner, replacement_section_and_banner),
+        ],
+    )
+
+
 def patch_xcstrings(lc_root: Path) -> None:
     path = lc_root / "Resources/Localizable.xcstrings"
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -1352,6 +3575,30 @@ def patch_xcstrings(lc_root: Path) -> None:
             "Another app already occupies this install location in the shared folder, so the overwrite upgrade cannot continue.",
             "共享目录里已有其他 App 占用该安装位置，无法覆盖升级。",
         ),
+        "lc.sources.action.update": (
+            "Update",
+            "更新",
+        ),
+        "lc.sources.status.installed": (
+            "Installed",
+            "已安装",
+        ),
+        "lc.sources.reinstall.title %@": (
+            "Reinstall \"%@\"?",
+            "重新安装「%@」？",
+        ),
+        "lc.sources.reinstall.message %@": (
+            "Version %@ is already up to date. Overwrite and reinstall now? User data and shared state will be kept",
+            "当前已是最新版本（%@），是否重新覆盖安装？（保留原有用户数据与共享状态）",
+        ),
+        "lc.sources.reinstall.confirm": (
+            "Reinstall",
+            "重新安装",
+        ),
+        "lc.sources.installInProgress": (
+            "Another installation or update is currently in progress",
+            "当前已有安装或更新任务正在进行，请稍候",
+        ),
     }
 
     for key, (en_val, zh_val) in new_entries.items():
@@ -1362,6 +3609,13 @@ def patch_xcstrings(lc_root: Path) -> None:
                 "zh-Hans": {"stringUnit": {"state": "translated", "value": zh_val}},
             },
         }
+
+    # Remove trailing Chinese full-stop '。' on all lc.sources.* Chinese strings
+    for key, entry in strings.items():
+        if key.startswith("lc.sources."):
+            zh_unit = entry.get("localizations", {}).get("zh-Hans", {}).get("stringUnit")
+            if zh_unit and isinstance(zh_unit.get("value"), str) and zh_unit["value"].endswith("。"):
+                zh_unit["value"] = zh_unit["value"].rstrip("。")
 
     missing_zh = [
         k for k, v in strings.items()
@@ -1388,9 +3642,12 @@ def main() -> int:
         return 1
 
     patch_utils_extensions(lc_root)
+    patch_shared_model(lc_root)
+    write_source_state_core(lc_root)
     patch_app_model(lc_root)
     patch_install_overwrite(lc_root)
     patch_app_list_view(lc_root)
+    patch_sources_view(lc_root)
     patch_app_settings_view(lc_root)
     patch_app_banner(lc_root)
     patch_view_extensions(lc_root)
