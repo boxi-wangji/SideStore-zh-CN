@@ -537,7 +537,7 @@ jobs:
                   b"lc.sources.status.installed",
                   b"lc.sources.versionDiff %@ %@",
                   b"lc.sources.reinstall.confirm",
-                  b"reloadInfoPlistFromDisk",
+                  b"reloadBundleMetadata",
                   b"[LC] Source overwrite upgrade",
               ):
                   assert marker in lc_ui_bin, f"Missing expected marker in LiveContainerSwiftUI binary: {marker!r}"

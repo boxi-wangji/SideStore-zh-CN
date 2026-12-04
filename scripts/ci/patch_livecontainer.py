@@ -67,7 +67,7 @@ def patch_app_info(lc_root: Path) -> None:
     replacement_h = """- (NSString*)bundleIdentifier;
 - (NSString*)version;
 - (NSString*)buildVersion;
-- (BOOL)reloadInfoPlistFromDisk;"""
+- (BOOL)reloadBundleMetadata NS_SWIFT_NAME(reloadBundleMetadata());"""
     patch_file(header_path, [(target_h, replacement_h)])
 
     impl_path = lc_root / "LiveContainerSwiftUI/Models/LCAppInfo.m"
@@ -111,7 +111,7 @@ def patch_app_info(lc_root: Path) -> None:
     return nil;
 }
 
-- (BOOL)reloadInfoPlistFromDisk {
+- (BOOL)reloadBundleMetadata {
     if (!_bundlePath || [_bundlePath length] == 0) {
         return NO;
     }
@@ -1152,7 +1152,7 @@ def patch_app_list_view(lc_root: Path) -> None:
 
     private func reloadInstalledAppMetadataFromDisk() {
         for app in (sharedModel.apps + sharedModel.hiddenApps) where !app.isBuiltInSideStore {
-            if app.appInfo.reloadInfoPlistFromDisk() {
+            if app.appInfo.reloadBundleMetadata() {
                 app.objectWillChange.send()
             }
         }
