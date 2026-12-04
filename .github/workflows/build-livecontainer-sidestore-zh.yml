@@ -510,6 +510,7 @@ jobs:
                   b"[LC] Source overwrite upgrade",
               ):
                   assert marker in lc_ui_bin, f"Missing expected marker in LiveContainerSwiftUI binary: {marker!r}"
+              assert b"lc.sources.refreshAll" not in lc_ui_bin, "Top-left refresh button string lc.sources.refreshAll must be removed from LiveContainerSwiftUI!"
               print("OK: Auto-Shared & Batch-Convert binary markers verified in LiveContainerSwiftUI.framework")
 
               # 5. Verify SideStoreApp.framework Info.plist, LCAppInfo.plist, and binary markers

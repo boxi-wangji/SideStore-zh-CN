@@ -2113,6 +2113,21 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
         }
     }"""
 
+    target_loader_net = """enum AltStoreSourceLoader {
+    static func load(from url: URL) async throws -> (AltStoreSource, Data) {
+        let (data, response) = try await URLSession.shared.data(from: url)"""
+
+    replacement_loader_net = """enum AltStoreSourceLoader {
+    static func load(from url: URL) async throws -> (AltStoreSource, Data) {
+        if url.isFileURL {
+            let data = try Data(contentsOf: url)
+            let source = try decode(from: data, baseURL: url)
+            return (source, data)
+        }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        let (data, response) = try await URLSession.shared.data(for: request)"""
+
     target_loader = """        let apps = (response.apps ?? []).compactMap { appResponse in
             buildApp(from: appResponse, baseURL: baseURL, fallbackTint: response.tintColor)
         }
@@ -2331,6 +2346,23 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
                         .padding(.vertical)
                     }
                 }
+            }
+            .navigationTitle("lc.tabView.sources".loc)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    if viewModel.isRefreshingAll {
+                        ProgressView()
+                    } else {
+                        Button("lc.sources.refreshAll".loc, systemImage: "arrow.clockwise") {
+                            Task { await viewModel.refreshAllSources() }
+                        }
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("lc.sources.addSource".loc, systemImage: "plus") {
+                        isManagingSources = true
+                    }
+                }
             }"""
 
     replacement_view = """struct LCSourcesView: View {
@@ -2352,20 +2384,20 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
 
     var body: some View {
         NavigationView {
-            Group {
-                if viewModel.sources.isEmpty {
-                    VStack(spacing: 12) {
-                        Image(systemName: "link.badge.plus")
-                            .font(.system(size: 48))
-                            .foregroundColor(.secondary)
-                        Text("lc.sources.empty".loc)
-                            .multilineTextAlignment(.center)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-                } else {
-                    ScrollView {
+            ScrollView {
+                Group {
+                    if viewModel.sources.isEmpty {
+                        VStack(spacing: 12) {
+                            Image(systemName: "link.badge.plus")
+                                .font(.system(size: 48))
+                                .foregroundColor(.secondary)
+                            Text("lc.sources.empty".loc)
+                                .multilineTextAlignment(.center)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding()
+                        .frame(maxWidth: .infinity, minHeight: 360, alignment: .center)
+                    } else {
                         LazyVStack(spacing: 16) {
                             ForEach(viewModel.sources, id: \\.id) { item in
                                 let apps = filteredApps(for: item)
@@ -2398,12 +2430,25 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
                         }
                         .padding(.vertical)
                     }
-                    .refreshable {
+                }
+                .background(
+                    LCScrollViewPullRefreshSupport {
                         await viewModel.refreshAllSources()
                     }
-                }
+                )
             }
-            .navigationBarProgressBar(show: $installProgressVisible, progress: $installProgressPercentage)"""
+            .refreshable {
+                await viewModel.refreshAllSources()
+            }
+            .navigationBarProgressBar(show: $installProgressVisible, progress: $installProgressPercentage)
+            .navigationTitle("lc.tabView.sources".loc)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("lc.sources.addSource".loc, systemImage: "plus") {
+                        isManagingSources = true
+                    }
+                }
+            }"""
 
     target_lifecycle = """        .onAppear {
             if sharedModel.selectedTab == .sources {
@@ -3120,6 +3165,60 @@ private struct LCSourceAppBanner: View {
     }
 }
 
+private struct LCScrollViewPullRefreshSupport: UIViewRepresentable {
+    let onRefresh: @Sendable () async -> Void
+
+    final class Coordinator: NSObject {
+        var onRefresh: @Sendable () async -> Void
+
+        init(onRefresh: @escaping @Sendable () async -> Void) {
+            self.onRefresh = onRefresh
+        }
+
+        @objc func handleRefresh(_ sender: UIRefreshControl) {
+            let action = onRefresh
+            Task { @MainActor in
+                await action()
+                sender.endRefreshing()
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onRefresh: onRefresh)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView(frame: .zero)
+        view.isHidden = true
+        view.isUserInteractionEnabled = false
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.onRefresh = onRefresh
+        DispatchQueue.main.async {
+            var current: UIView? = uiView.superview
+            while let candidate = current {
+                if let scrollView = candidate as? UIScrollView {
+                    scrollView.alwaysBounceVertical = true
+                    if #unavailable(iOS 16.0), scrollView.refreshControl == nil {
+                        let control = UIRefreshControl()
+                        control.addTarget(
+                            context.coordinator,
+                            action: #selector(Coordinator.handleRefresh(_:)),
+                            for: .valueChanged
+                        )
+                        scrollView.refreshControl = control
+                    }
+                    break
+                }
+                current = candidate.superview
+            }
+        }
+    }
+}
+
 @MainActor
 private enum LCSourceAppInstaller {
     nonisolated static func decompress(_ path: String, _ destination: String, _ progress: Progress) async -> Int32 {
@@ -3455,6 +3554,7 @@ private enum LCSourceAppInstaller {
             (target_models, replacement_models),
             (target_responses, replacement_responses),
             (target_vm, replacement_vm),
+            (target_loader_net, replacement_loader_net),
             (target_loader, replacement_loader),
             (target_view, replacement_view),
             (target_lifecycle, replacement_lifecycle),
