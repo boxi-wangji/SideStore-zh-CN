@@ -188,7 +188,29 @@ func runAllTests() throws {
     let p2 = try decoder.decode(FlexibleFeedAppProbe.self, from: Data(#"{"version":"1.8.0","buildNumber":12}"#.utf8))
     expect(p2.version == "1.8.0" && p2.buildVersion == "12", "Integer buildNumber fallback failed")
 
-    print("OK: All 24 LCSourceStateCore unit assertions passed!")
+    // 5. Unified version formatting across Sources tab and App tab
+    expect(
+        LCSourceVersionComparator.formatVersion(shortVersion: "1.8.0", buildVersion: "11") == "1.8.0 (11)",
+        "1.8.0 + 11 must format as 1.8.0 (11)"
+    )
+    expect(
+        LCSourceVersionComparator.formatVersion(shortVersion: "1.2.0", buildVersion: "7") == "1.2.0 (7)",
+        "1.2.0 + 7 must format as 1.2.0 (7)"
+    )
+    expect(
+        LCSourceVersionComparator.formatVersion(shortVersion: "3.8.14", buildVersion: "3.8.14") == "3.8.14",
+        "Identical shortVersion and buildVersion must not duplicate parentheses"
+    )
+    expect(
+        LCSourceVersionComparator.formatVersion(shortVersion: "1.0.0", buildVersion: nil) == "1.0.0",
+        "Nil buildVersion must return shortVersion"
+    )
+    expect(
+        LCSourceVersionComparator.formatVersion(shortVersion: nil, buildVersion: nil) == "?",
+        "Empty shortVersion and buildVersion must fallback to ?"
+    )
+
+    print("OK: All 29 LCSourceStateCore unit assertions passed!")
 }
 
 @main

@@ -60,8 +60,111 @@ def patch_utils_extensions(lc_root: Path) -> None:
     patch_file(path, [(target, replacement)])
 
 
+def patch_app_info(lc_root: Path) -> None:
+    header_path = lc_root / "LiveContainerSwiftUI/Models/LCAppInfo.h"
+    target_h = """- (NSString*)bundleIdentifier;
+- (NSString*)version;"""
+    replacement_h = """- (NSString*)bundleIdentifier;
+- (NSString*)version;
+- (NSString*)buildVersion;
+- (BOOL)reloadInfoPlistFromDisk;"""
+    patch_file(header_path, [(target_h, replacement_h)])
+
+    impl_path = lc_root / "LiveContainerSwiftUI/Models/LCAppInfo.m"
+    target_m = """- (NSString*)version {
+    NSString* version = _infoPlist[@"CFBundleShortVersionString"];
+    if (!version) {
+        version = _infoPlist[@"CFBundleVersion"];
+    }
+    if(version) {
+        return version;
+    } else {
+        return @"Unknown";
+    }
+}"""
+    replacement_m = """- (NSString*)version {
+    id shortRaw = _infoPlist[@"CFBundleShortVersionString"];
+    NSString* version = nil;
+    if ([shortRaw isKindOfClass:NSString.class] && [(NSString*)shortRaw length] > 0) {
+        version = (NSString*)shortRaw;
+    } else if ([shortRaw isKindOfClass:NSNumber.class]) {
+        version = [(NSNumber*)shortRaw stringValue];
+    }
+    if (!version || [version length] == 0) {
+        version = [self buildVersion];
+    }
+    if(version && [version length] > 0) {
+        return version;
+    } else {
+        return @"Unknown";
+    }
+}
+
+- (NSString*)buildVersion {
+    id raw = _infoPlist[@"CFBundleVersion"];
+    if ([raw isKindOfClass:NSString.class] && [(NSString*)raw length] > 0) {
+        return (NSString*)raw;
+    }
+    if ([raw isKindOfClass:NSNumber.class]) {
+        return [(NSNumber*)raw stringValue];
+    }
+    return nil;
+}
+
+- (BOOL)reloadInfoPlistFromDisk {
+    if (!_bundlePath || [_bundlePath length] == 0) {
+        return NO;
+    }
+    NSString* plistPath = [_bundlePath stringByAppendingPathComponent:@"Info.plist"];
+    NSMutableDictionary* latest = [NSMutableDictionary dictionaryWithContentsOfFile:plistPath];
+    if (!latest) {
+        return NO;
+    }
+    NSString* oldShort = [_infoPlist[@"CFBundleShortVersionString"] description] ?: @"";
+    NSString* oldBuild = [_infoPlist[@"CFBundleVersion"] description] ?: @"";
+    NSString* oldDisplay = [_infoPlist[@"CFBundleDisplayName"] description] ?: @"";
+    NSString* newShort = [latest[@"CFBundleShortVersionString"] description] ?: @"";
+    NSString* newBuild = [latest[@"CFBundleVersion"] description] ?: @"";
+    NSString* newDisplay = [latest[@"CFBundleDisplayName"] description] ?: @"";
+    BOOL changed = ![oldShort isEqualToString:newShort]
+        || ![oldBuild isEqualToString:newBuild]
+        || ![oldDisplay isEqualToString:newDisplay];
+    _infoPlist = latest;
+    NSMutableDictionary* latestLC = [NSMutableDictionary dictionaryWithContentsOfFile:[_bundlePath stringByAppendingPathComponent:@"LCAppInfo.plist"]];
+    if (latestLC) {
+        _info = latestLC;
+    }
+    return changed;
+}"""
+    patch_file(impl_path, [(target_m, replacement_m)])
+
+
 def patch_app_model(lc_root: Path) -> None:
     path = lc_root / "LiveContainerSwiftUI/Models/LCAppModel.swift"
+    target_version = """    public var version: String {
+        get {
+            return appInfo.version() ?? "?"
+        }
+    }"""
+    replacement_version = """    public var version: String {
+        get {
+            return appInfo.version() ?? "?"
+        }
+    }
+
+    public var buildVersion: String? {
+        if let raw = appInfo.buildVersion()?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            return raw
+        }
+        return nil
+    }
+
+    public var formattedVersion: String {
+        LCSourceVersionComparator.formatVersion(
+            shortVersion: appInfo.version(),
+            buildVersion: buildVersion
+        )
+    }"""
     target = """    static func copy(fromApp: LCAppModel, toAppInfo: LCAppInfo) {"""
 
     replacement = """    var isBuiltInSideStore: Bool {
@@ -354,7 +457,7 @@ def patch_app_model(lc_root: Path) -> None:
 
     static func copy(fromApp: LCAppModel, toAppInfo: LCAppInfo) {"""
 
-    patch_file(path, [(target, replacement)])
+    patch_file(path, [(target_version, replacement_version), (target, replacement)])
 
 
 def patch_shared_model(lc_root: Path) -> None:
@@ -404,16 +507,43 @@ public struct LCInstalledAppRecord: Equatable, Hashable {
     }
 
     public var formattedVersion: String {
-        if let build = buildVersion, !build.isEmpty {
-            return "\\(shortVersion) (\\(build))"
-        }
-        return shortVersion
+        LCSourceVersionComparator.formatVersion(shortVersion: shortVersion, buildVersion: buildVersion)
     }
 }
 
 public enum LCSourceVersionComparator {
     public static func normalizeBundleIdentifier(_ raw: String?) -> String {
         (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    public static func formatVersion(shortVersion: String?, buildVersion: String?) -> String {
+        let shortTrimmed = (shortVersion ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let buildTrimmed = (buildVersion ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let validShort = (shortTrimmed.isEmpty || shortTrimmed == "?" || shortTrimmed.caseInsensitiveCompare("unknown") == .orderedSame) ? "" : shortTrimmed
+        let validBuild = (buildTrimmed.isEmpty || buildTrimmed == "?" || buildTrimmed.caseInsensitiveCompare("unknown") == .orderedSame) ? "" : buildTrimmed
+        if validShort.isEmpty && validBuild.isEmpty {
+            return "?"
+        }
+        if validShort.isEmpty {
+            return validBuild
+        }
+        if validBuild.isEmpty {
+            return validShort
+        }
+        if stripLeadingV(validShort).caseInsensitiveCompare(stripLeadingV(validBuild)) == .orderedSame {
+            return validShort
+        }
+        return "\\(validShort) (\\(validBuild))"
+    }
+
+    private static func plistString(_ raw: Any?) -> String {
+        if let str = raw as? String {
+            return str.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let num = raw as? NSNumber {
+            return num.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return ""
     }
 
     private static func stripLeadingV(_ raw: String) -> String {
@@ -568,8 +698,8 @@ public enum LCSourceVersionComparator {
         let infoPlist = NSDictionary(contentsOf: folder.appendingPathComponent("Info.plist")) as? [String: Any]
         let lcInfoPlist = NSDictionary(contentsOf: folder.appendingPathComponent("LCAppInfo.plist")) as? [String: Any]
 
-        let rawShort = (infoPlist?["CFBundleShortVersionString"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let rawBuild = (infoPlist?["CFBundleVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawShort = plistString(infoPlist?["CFBundleShortVersionString"])
+        let rawBuild = plistString(infoPlist?["CFBundleVersion"])
         let shortVersion = !rawShort.isEmpty ? rawShort : rawBuild
         guard !shortVersion.isEmpty else {
             return []
@@ -900,7 +1030,7 @@ def patch_install_overwrite(lc_root: Path) -> None:
 
         if matchedModel != nil || matchedFolder != nil {
             var oldName = matchedModel?.displayName ?? (newAppInfo.displayName() ?? newBundleId)
-            var oldVersion = matchedModel?.version ?? "Unknown"
+            var oldVersion = matchedModel?.formattedVersion ?? "?"
             if matchedModel == nil, let folder = matchedFolder,
                let info = NSDictionary(contentsOf: folder.appendingPathComponent("Info.plist")) as? [String: Any] {
                 if let name = info["CFBundleDisplayName"] as? String, !name.isEmpty {
@@ -908,11 +1038,15 @@ def patch_install_overwrite(lc_root: Path) -> None:
                 } else if let name = info["CFBundleName"] as? String, !name.isEmpty {
                     oldName = name
                 }
-                oldVersion = (info["CFBundleShortVersionString"] as? String)
-                    ?? (info["CFBundleVersion"] as? String)
-                    ?? "Unknown"
+                oldVersion = LCSourceVersionComparator.formatVersion(
+                    shortVersion: (info["CFBundleShortVersionString"] as? String) ?? (info["CFBundleShortVersionString"] as? NSNumber)?.stringValue,
+                    buildVersion: (info["CFBundleVersion"] as? String) ?? (info["CFBundleVersion"] as? NSNumber)?.stringValue
+                )
             }
-            let newVersion = newAppInfo.version() ?? "Unknown"
+            let newVersion = LCSourceVersionComparator.formatVersion(
+                shortVersion: newAppInfo.version(),
+                buildVersion: newAppInfo.buildVersion()
+            )
             let title = String.localizedStringWithFormat("lc.appUpgrade.detectedTitle %@".loc, oldName)
             let message = String.localizedStringWithFormat("lc.appUpgrade.message %@ %@".loc, oldVersion, newVersion)
             let confirmed: Bool = await withUnsafeContinuation { continuation in
@@ -981,6 +1115,10 @@ def patch_app_list_view(lc_root: Path) -> None:
             }"""
     replacement_appear = """            .onAppear {
                 onAppear()
+                reloadInstalledAppMetadataFromDisk()
+            }
+            .onForeground {
+                reloadInstalledAppMetadataFromDisk()
             }
             .onChange(of: sharedModel.apps) { apps in
                 for app in apps where app.delegate == nil {
@@ -992,6 +1130,33 @@ def patch_app_list_view(lc_root: Path) -> None:
                     app.delegate = self
                 }
             }"""
+
+    target_on_appear_fn = """    func onAppear() {
+        for app in sharedModel.apps {
+            app.delegate = self
+        }
+        for app in sharedModel.hiddenApps {
+            app.delegate = self
+        }
+        didAppear = true
+    }"""
+    replacement_on_appear_fn = """    func onAppear() {
+        for app in sharedModel.apps {
+            app.delegate = self
+        }
+        for app in sharedModel.hiddenApps {
+            app.delegate = self
+        }
+        didAppear = true
+    }
+
+    private func reloadInstalledAppMetadataFromDisk() {
+        for app in (sharedModel.apps + sharedModel.hiddenApps) where !app.isBuiltInSideStore {
+            if app.appInfo.reloadInfoPlistFromDisk() {
+                app.objectWillChange.send()
+            }
+        }
+    }"""
 
     target_guard_url = """    func installFromUrl(urlStr: String) async {
         // ignore any install request if we are installing another app
@@ -1143,6 +1308,7 @@ def patch_app_list_view(lc_root: Path) -> None:
         path,
         [
             (target_appear, replacement_appear),
+            (target_on_appear_fn, replacement_on_appear_fn),
             (target, replacement),
             (target_guard_url, replacement_guard_url),
         ],
@@ -1393,6 +1559,19 @@ def patch_app_banner(lc_root: Path) -> None:
         }
     }"""
     patch_file(path, [(target_menu, replacement_menu), (target_uninstall, replacement_uninstall)])
+
+    banner_view_path = lc_root / "LiveContainerSwiftUI/Views/AppList/LCAppBanner/LCAppBannerView.swift"
+    target_ver_label = """        versionLabel.text = "\\(model.version) - \\(model.bundleIdentifier)" """.rstrip()
+    replacement_ver_label = """        versionLabel.text = "\\(model.formattedVersion) • \\(model.bundleIdentifier)" """.rstrip()
+    target_a11y = """        var accessibilityParts = [model.displayName, "\\(model.version) - \\(model.bundleIdentifier)"]"""
+    replacement_a11y = """        var accessibilityParts = [model.displayName, "\\(model.formattedVersion) • \\(model.bundleIdentifier)"]"""
+    patch_file(
+        banner_view_path,
+        [
+            (target_ver_label, replacement_ver_label),
+            (target_a11y, replacement_a11y),
+        ],
+    )
 
 
 def patch_view_extensions(lc_root: Path) -> None:
@@ -2387,13 +2566,23 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
             ScrollView {
                 Group {
                     if viewModel.sources.isEmpty {
-                        VStack(spacing: 12) {
+                        VStack(spacing: 14) {
                             Image(systemName: "link.badge.plus")
                                 .font(.system(size: 48))
                                 .foregroundColor(.secondary)
                             Text("lc.sources.empty".loc)
                                 .multilineTextAlignment(.center)
                                 .foregroundStyle(.secondary)
+                            Button {
+                                isManagingSources = true
+                            } label: {
+                                Label("lc.sources.addSource".loc, systemImage: "plus")
+                                    .font(.subheadline.weight(.semibold))
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 8)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .clipShape(Capsule())
                         }
                         .padding()
                         .frame(maxWidth: .infinity, minHeight: 360, alignment: .center)
@@ -2408,6 +2597,7 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
                                     isExpanded: viewModel.isSourceExpanded(item.url),
                                     installStateProvider: { viewModel.installState(for: $0) },
                                     installingBundleID: installingBundleID,
+                                    onAddSource: { isManagingSources = true },
                                     onRefresh: { Task { await viewModel.refreshSource(item) } },
                                     onInstall: handleAppAction(app:),
                                     onRemove: { sourcePendingRemoval = item },
@@ -2441,14 +2631,7 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
                 await viewModel.refreshAllSources()
             }
             .navigationBarProgressBar(show: $installProgressVisible, progress: $installProgressPercentage)
-            .navigationTitle("lc.tabView.sources".loc)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("lc.sources.addSource".loc, systemImage: "plus") {
-                        isManagingSources = true
-                    }
-                }
-            }"""
+            .navigationTitle("lc.tabView.sources".loc)"""
 
     target_lifecycle = """        .onAppear {
             if sharedModel.selectedTab == .sources {
@@ -2498,10 +2681,12 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
                 let versionDisplay: String = {
                     switch viewModel.installState(for: target) {
                     case let .installed(ver, build), let .updateAvailable(ver, build):
-                        if let build, !build.isEmpty { return "\\(ver) (\\(build))" }
-                        return ver
+                        return LCSourceVersionComparator.formatVersion(shortVersion: ver, buildVersion: build)
                     case .notInstalled:
-                        return target.latestVersion?.version ?? ""
+                        return LCSourceVersionComparator.formatVersion(
+                            shortVersion: target.latestVersion?.version,
+                            buildVersion: target.latestVersion?.buildVersion
+                        )
                     }
                 }()
                 Text("lc.sources.reinstall.message %@".localizeWithFormat(versionDisplay))
@@ -2681,6 +2866,145 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
             viewModel.toggleExpansion(for: url)
         }
     }"""
+
+    target_manage_sheet = """            List {
+                Section {
+                    if viewModel.sources.isEmpty {
+                        Text("lc.sources.empty".loc)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(viewModel.sources, id: \\.id) { item in
+                            HStack(alignment: .top, spacing: 12) {
+                                SourceIconView(url: resolvedIconURL(for: item))
+                                    .frame(width: 36, height: 36)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(item.displayName)
+                                        .bold()
+                                    Text(item.url.absoluteString)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                }
+                            }
+                            .swipeActions(edge: .trailing) {
+                                Button(role: .destructive) {
+                                    sourcePendingRemoval = item
+                                } label: {
+                                    Label("lc.sources.removeSource".loc, systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                } header: {
+                    Text("lc.sources.manage.current".loc)
+                }
+                
+                Section {
+                    VStack(alignment: .leading, spacing: 12) {
+                        TextField("https://example.com/source.json", text: $manualSourceValue)
+                            .textContentType(.URL)
+                            .keyboardType(.URL)
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                            .focused($isManualFieldFocused)
+                        
+                        Button {
+                            attemptManualAdd()
+                        } label: {
+                            if isAddingManual {
+                                ProgressView()
+                                    .frame(maxWidth: .infinity)
+                            } else {
+                                Text("lc.sources.addSource".loc)
+                                    .frame(maxWidth: .infinity)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(manualSourceValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isAddingManual)
+                    }
+                    .padding(.vertical, 4)
+                } header: {
+                    Text("lc.sources.manage.manual".loc)
+                }
+            }"""
+
+    replacement_manage_sheet = """            List {
+                Section {
+                    VStack(alignment: .leading, spacing: 12) {
+                        TextField("https://example.com/source.json", text: $manualSourceValue)
+                            .textContentType(.URL)
+                            .keyboardType(.URL)
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                            .focused($isManualFieldFocused)
+
+                        Button {
+                            attemptManualAdd()
+                        } label: {
+                            if isAddingManual {
+                                ProgressView()
+                                    .frame(maxWidth: .infinity)
+                            } else {
+                                Text("lc.sources.addSource".loc)
+                                    .frame(maxWidth: .infinity)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(manualSourceValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isAddingManual)
+                    }
+                    .padding(.vertical, 4)
+                } header: {
+                    Text("lc.sources.manage.manual".loc)
+                }
+
+                Section {
+                    if viewModel.sources.isEmpty {
+                        Text("lc.sources.empty".loc)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(viewModel.sources, id: \\.id) { item in
+                            HStack(alignment: .top, spacing: 12) {
+                                SourceIconView(url: resolvedIconURL(for: item))
+                                    .frame(width: 36, height: 36)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(item.displayName)
+                                        .bold()
+                                    Text(item.url.absoluteString)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                }
+                            }
+                            .swipeActions(edge: .trailing) {
+                                Button(role: .destructive) {
+                                    sourcePendingRemoval = item
+                                } label: {
+                                    Label("lc.sources.removeSource".loc, systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                } header: {
+                    Text("lc.sources.manage.current".loc)
+                }
+            }
+            .onAppear {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                    isManualFieldFocused = true
+                }
+            }"""
+
+    target_attempt_add = """            if success {
+                manualSourceValue = ""
+                isManualFieldFocused = false
+            }"""
+    replacement_attempt_add = """            if success {
+                manualSourceValue = ""
+                isManualFieldFocused = false
+                isPresented = false
+            }"""
 
     target_section_and_banner = """private struct AltStoreSourceSectionView: View {
     let item: AltStoreSourcesViewModel.SourceItem
@@ -2887,6 +3211,7 @@ private struct LCSourceAppBanner: View {
     let isExpanded: Bool
     let installStateProvider: (AltStoreSourceApp) -> LCSourceInstallState
     let installingBundleID: String?
+    let onAddSource: () -> Void
     let onRefresh: () -> Void
     let onInstall: (AltStoreSourceApp) -> Void
     let onRemove: () -> Void
@@ -2908,10 +3233,14 @@ private struct LCSourceAppBanner: View {
                 }
                 .buttonStyle(.plain)
                 Spacer()
-                if item.isLoading {
-                    ProgressView()
-                } else {
+                HStack(spacing: 8) {
+                    if item.isLoading {
+                        ProgressView()
+                            .scaleEffect(0.85)
+                    }
                     Menu {
+                        Button("lc.sources.addSource".loc, systemImage: "plus", action: onAddSource)
+                        Divider()
                         Button("lc.sources.refresh".loc, systemImage: "arrow.clockwise", action: onRefresh)
                         Button("lc.sources.removeSource".loc, systemImage: "trash", role: .destructive, action: onRemove)
                     } label: {
@@ -3011,10 +3340,7 @@ private struct LCSourceAppBanner: View {
 
     private var remoteVersionText: String {
         guard let latest = app.latestVersion else { return "" }
-        if let build = latest.buildVersion, !build.isEmpty {
-            return "\\(latest.version) (\\(build))"
-        }
-        return latest.version
+        return LCSourceVersionComparator.formatVersion(shortVersion: latest.version, buildVersion: latest.buildVersion)
     }
 
     private var metadataText: String {
@@ -3023,13 +3349,9 @@ private struct LCSourceAppBanner: View {
             return app.bundleIdentifier
         }
         if case let .updateAvailable(instVer, instBuild) = installState {
-            let instText: String = {
-                if let instBuild, !instBuild.isEmpty {
-                    return "\\(instVer) (\\(instBuild))"
-                }
-                return instVer
-            }()
-            return "\\(instText) → \\(remoteText) • \\(app.bundleIdentifier)"
+            let instText = LCSourceVersionComparator.formatVersion(shortVersion: instVer, buildVersion: instBuild)
+            let diffText = "lc.sources.versionDiff %@ %@".localizeWithFormat(instText, remoteText)
+            return "\\(diffText) • \\(app.bundleIdentifier)"
         }
         return "\\(remoteText) • \\(app.bundleIdentifier)"
     }
@@ -3369,8 +3691,11 @@ private enum LCSourceAppInstaller {
 
             if !silentOverwrite {
                 let oldName = matchedModel?.displayName ?? (newAppInfo.displayName() ?? newBundleId)
-                let oldVersion = matchedModel?.version ?? "Unknown"
-                let newVersion = newAppInfo.version() ?? "Unknown"
+                let oldVersion = matchedModel?.formattedVersion ?? "?"
+                let newVersion = LCSourceVersionComparator.formatVersion(
+                    shortVersion: newAppInfo.version(),
+                    buildVersion: newAppInfo.buildVersion()
+                )
                 let title = String.localizedStringWithFormat("lc.appUpgrade.detectedTitle %@".loc, oldName)
                 let message = String.localizedStringWithFormat("lc.appUpgrade.message %@ %@".loc, oldVersion, newVersion)
                 let confirmed: Bool = await withUnsafeContinuation { continuation in
@@ -3559,6 +3884,8 @@ private enum LCSourceAppInstaller {
             (target_view, replacement_view),
             (target_lifecycle, replacement_lifecycle),
             (target_actions, replacement_actions),
+            (target_manage_sheet, replacement_manage_sheet),
+            (target_attempt_add, replacement_attempt_add),
             (target_section_and_banner, replacement_section_and_banner),
         ],
     )
@@ -3675,6 +4002,22 @@ def patch_xcstrings(lc_root: Path) -> None:
             "Another app already occupies this install location in the shared folder, so the overwrite upgrade cannot continue.",
             "共享目录里已有其他 App 占用该安装位置，无法覆盖升级。",
         ),
+        "lc.sources.addSource": (
+            "Add Source",
+            "添加软件源",
+        ),
+        "lc.sources.addSourcePrompt": (
+            "Add Source",
+            "添加软件源",
+        ),
+        "lc.sources.empty": (
+            "No sources added yet",
+            "当前暂无软件源",
+        ),
+        "lc.sources.versionDiff %@ %@": (
+            "Installed %@ → Latest %@",
+            "已装 %@ → 最新 %@",
+        ),
         "lc.sources.action.update": (
             "Update",
             "更新",
@@ -3710,12 +4053,11 @@ def patch_xcstrings(lc_root: Path) -> None:
             },
         }
 
-    # Remove trailing Chinese full-stop '。' on all lc.sources.* Chinese strings
-    for key, entry in strings.items():
-        if key.startswith("lc.sources."):
-            zh_unit = entry.get("localizations", {}).get("zh-Hans", {}).get("stringUnit")
-            if zh_unit and isinstance(zh_unit.get("value"), str) and zh_unit["value"].endswith("。"):
-                zh_unit["value"] = zh_unit["value"].rstrip("。")
+    # Remove trailing Chinese full-stop '。' across all zh-Hans strings globally
+    for entry in strings.values():
+        zh_unit = entry.get("localizations", {}).get("zh-Hans", {}).get("stringUnit")
+        if zh_unit and isinstance(zh_unit.get("value"), str) and zh_unit["value"].endswith("。"):
+            zh_unit["value"] = zh_unit["value"].rstrip("。")
 
     missing_zh = [
         k for k, v in strings.items()
@@ -3744,6 +4086,7 @@ def main() -> int:
     patch_utils_extensions(lc_root)
     patch_shared_model(lc_root)
     write_source_state_core(lc_root)
+    patch_app_info(lc_root)
     patch_app_model(lc_root)
     patch_install_overwrite(lc_root)
     patch_app_list_view(lc_root)

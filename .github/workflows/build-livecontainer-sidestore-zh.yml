@@ -345,6 +345,10 @@ jobs:
           info["CFBundleURLTypes"] = url_types
           info["INIntentsSupported"] = ["RefreshAllIntent", "ViewAppIntent"]
           info["NSUserActivityTypes"] = ["RefreshAllIntent", "ViewAppIntent"]
+          build_num = os.environ.get("BUILD_NUM", "").strip()
+          short_commit = os.environ.get("SHORT_COMMIT", "").strip()
+          if build_num and short_commit:
+              info["LCVersionInfo"] = f"zh-CN #{build_num} ({short_commit})"
 
           with open(info_path, "wb") as f:
               plistlib.dump(info, f, fmt=plistlib.FMT_BINARY)
@@ -531,7 +535,9 @@ jobs:
                   b"LCAltStoreSourceExpansionStates",
                   b"lc.sources.action.update",
                   b"lc.sources.status.installed",
+                  b"lc.sources.versionDiff %@ %@",
                   b"lc.sources.reinstall.confirm",
+                  b"reloadInfoPlistFromDisk",
                   b"[LC] Source overwrite upgrade",
               ):
                   assert marker in lc_ui_bin, f"Missing expected marker in LiveContainerSwiftUI binary: {marker!r}"
@@ -576,20 +582,22 @@ jobs:
               assert zh_s.get("lc.appDelete.deleteApp") == "删除 App"
               assert zh_s.get("lc.appDelete.keepData") == "删除 App（保留数据）"
               assert zh_s.get("lc.appDelete.wipeData") == "彻底删除（含用户数据）"
-              assert zh_s.get("lc.appDelete.sharedHasData") == "这是共享 App，删除后主 LiveContainer 与 LiveContainer2 都将移除此应用。请选择是否保留用户数据。"
-              assert zh_s.get("lc.appDelete.privateHasData") == "请选择仅删除应用本体，或连同用户数据一起彻底删除。"
-              assert zh_s.get("lc.appDelete.sharedNoData") == "这是共享 App，删除后主 LiveContainer 与 LiveContainer2 都将移除此应用。"
+              assert zh_s.get("lc.appDelete.sharedHasData") == "这是共享 App，删除后主 LiveContainer 与 LiveContainer2 都将移除此应用。请选择是否保留用户数据"
+              assert zh_s.get("lc.appDelete.privateHasData") == "请选择仅删除应用本体，或连同用户数据一起彻底删除"
+              assert zh_s.get("lc.appDelete.sharedNoData") == "这是共享 App，删除后主 LiveContainer 与 LiveContainer2 都将移除此应用"
               assert zh_s.get("lc.appUpgrade.overwrite") == "覆盖升级"
               assert zh_s.get("lc.appUpgrade.detectedTitle %@") == "检测到已安装的「%@」"
               assert zh_s.get("lc.appUpgrade.message %@ %@") == "当前版本 %@，新安装包版本 %@。是否直接覆盖升级？（将保留原有用户数据与共享状态）"
+              assert zh_s.get("lc.sources.addSource") == "添加软件源"
+              assert zh_s.get("lc.sources.versionDiff %@ %@") == "已装 %@ → 最新 %@"
               assert zh_s.get("lc.sources.action.update") == "更新"
               assert zh_s.get("lc.sources.status.installed") == "已安装"
               assert zh_s.get("lc.sources.reinstall.confirm") == "重新安装"
-              sources_period_keys = [
+              trailing_period_keys = [
                   k for k, v in zh_s.items()
-                  if k.startswith("lc.sources.") and isinstance(v, str) and v.endswith("。")
+                  if isinstance(v, str) and v.endswith("。")
               ]
-              assert not sources_period_keys, f"Unexpected trailing full-stop in lc.sources.*: {sources_period_keys}"
+              assert not trailing_period_keys, f"Unexpected trailing full-stop in zh-Hans strings: {trailing_period_keys}"
               root_s = plistlib.loads(z.read("Payload/LiveContainer.app/Settings.bundle/zh-Hans.lproj/Root.strings"))
               assert "Open SideStore" in root_s
               print(f"OK: LiveContainer zh-Hans coverage = {len(zh_s)}/{len(en_s)} (100%) + Auto-Shared zh-Hans + Settings.bundle localized")
