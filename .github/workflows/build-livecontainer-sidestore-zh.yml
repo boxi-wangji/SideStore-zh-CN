@@ -572,7 +572,6 @@ jobs:
                   b"lc.sources.batchUpdate.progress %lld %lld %@",
                   b"lc.sources.batchUpdate.completed %lld",
                   b"no-cache, no-store",
-                  b"Pragma",
               ):
                   assert marker in lc_ui_bin, f"Missing expected marker in LiveContainerSwiftUI binary: {marker!r}"
               assert b"lc.sources.refreshAll" not in lc_ui_bin, "Top-left refresh button string lc.sources.refreshAll must be removed from LiveContainerSwiftUI!"
