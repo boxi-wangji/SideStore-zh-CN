@@ -258,6 +258,25 @@ jobs:
             -o /tmp/test_lc_sources_core
           /tmp/test_lc_sources_core
 
+          echo "=== Running XCTest Suite (LCSourcesCoreXCTests) ==="
+          rm -rf /tmp/lc_xctest_pkg
+          mkdir -p /tmp/lc_xctest_pkg/Sources/LCSourceStateCore /tmp/lc_xctest_pkg/Tests/LCSourcesCoreXCTests
+          cat > /tmp/lc_xctest_pkg/Package.swift <<'EOF'
+          // swift-tools-version: 5.9
+          import PackageDescription
+          let package = Package(
+              name: "LCSourcesCoreTestPkg",
+              platforms: [.macOS(.v13)],
+              targets: [
+                  .target(name: "LCSourceStateCore"),
+                  .testTarget(name: "LCSourcesCoreXCTests", dependencies: ["LCSourceStateCore"]),
+              ]
+          )
+          EOF
+          cp lc_src/LiveContainerSwiftUI/Utilities/LCSourceStateCore.swift /tmp/lc_xctest_pkg/Sources/LCSourceStateCore/
+          { echo "import LCSourceStateCore"; cat scripts/ci/LCSourcesCoreXCTests.swift; } > /tmp/lc_xctest_pkg/Tests/LCSourcesCoreXCTests/LCSourcesCoreXCTests.swift
+          swift test --package-path /tmp/lc_xctest_pkg
+
           echo "=== Preparing LiveContainer Dependencies (OpenSSL.xcframework) ==="
           (
             cd lc_src
@@ -536,7 +555,6 @@ jobs:
                   b"lc.sources.action.update",
                   b"lc.sources.status.installed",
                   b"lc.sources.versionDiff %@ %@",
-                  b"lc.sources.reinstall.confirm",
                   b"reloadBundleMetadata",
                   b"[LC] Source overwrite upgrade",
                   b"LCSeededLocalHomeSourceV1",
@@ -544,12 +562,21 @@ jobs:
                   b"sidestore://install?url=http%3A%2F%2F10.0.0.130%3A18766%2Fhost%2Flivecontainer-sidestore.ipa",
                   b"LCSideStoreSyncedCertificate.plist",
                   b"com.kdt.livecontainer.sidestoreCertSynced",
-                  b"lc.sources.updateHost",
-                  b"lc.sources.batchUpdate.button %lld",
+                  b"lc.settings.upgradeSelf",
+                  b"lc.sources.batchInstall.action",
+                  b"lc.sources.batchInstall.availableCount %lld",
+                  b"lc.sources.batchInstall.progress %lld %lld %@",
+                  b"lc.sources.batchInstall.completed %lld",
+                  b"lc.sources.batchUpdate.action",
+                  b"lc.sources.batchUpdate.availableCount %lld",
                   b"lc.sources.batchUpdate.progress %lld %lld %@",
+                  b"lc.sources.batchUpdate.completed %lld",
+                  b"no-cache, no-store",
+                  b"Pragma",
               ):
                   assert marker in lc_ui_bin, f"Missing expected marker in LiveContainerSwiftUI binary: {marker!r}"
               assert b"lc.sources.refreshAll" not in lc_ui_bin, "Top-left refresh button string lc.sources.refreshAll must be removed from LiveContainerSwiftUI!"
+              assert b"lc.sources.updateHost" not in lc_ui_bin, "Removed jargon key lc.sources.updateHost must not remain in LiveContainerSwiftUI!"
               print("OK: Auto-Shared & Batch-Convert binary markers verified in LiveContainerSwiftUI.framework")
 
               # 5. Verify SideStoreApp.framework Info.plist, LCAppInfo.plist, and binary markers
@@ -593,20 +620,31 @@ jobs:
               assert zh_s.get("lc.appDelete.deleteApp") == "删除 App"
               assert zh_s.get("lc.appDelete.keepData") == "删除 App（保留数据）"
               assert zh_s.get("lc.appDelete.wipeData") == "彻底删除（含用户数据）"
-              assert zh_s.get("lc.appDelete.sharedHasData") == "这是共享 App，删除后主 LiveContainer 与 LiveContainer2 都将移除此应用。请选择是否保留用户数据"
+              assert zh_s.get("lc.appDelete.sharedHasData") == "这是共享 App，删除后主 LiveContainer 与 LiveContainer2 都将移除此应用，请选择是否保留用户数据"
               assert zh_s.get("lc.appDelete.privateHasData") == "请选择仅删除应用本体，或连同用户数据一起彻底删除"
               assert zh_s.get("lc.appDelete.sharedNoData") == "这是共享 App，删除后主 LiveContainer 与 LiveContainer2 都将移除此应用"
               assert zh_s.get("lc.appUpgrade.overwrite") == "覆盖升级"
               assert zh_s.get("lc.appUpgrade.detectedTitle %@") == "检测到已安装的「%@」"
-              assert zh_s.get("lc.appUpgrade.message %@ %@") == "当前版本 %@，新安装包版本 %@。是否直接覆盖升级？（将保留原有用户数据与共享状态）"
+              assert zh_s.get("lc.appUpgrade.message %@ %@") == "当前版本 %@，新安装包版本 %@，是否直接覆盖升级？（将保留原有用户数据与共享状态）"
               assert zh_s.get("lc.sources.addSource") == "添加软件源"
               assert zh_s.get("lc.sources.versionDiff %@ %@") == "已装 %@ → 最新 %@"
               assert zh_s.get("lc.sources.action.update") == "更新"
               assert zh_s.get("lc.sources.status.installed") == "已安装"
-              assert zh_s.get("lc.sources.reinstall.confirm") == "重新安装"
-              assert zh_s.get("lc.sources.updateHost") == "更新 LiveContainer 宿主"
-              assert zh_s.get("lc.sources.batchUpdate.button %lld") == "一键更新 (%lld)"
+              assert "lc.sources.updateHost" not in zh_s
+              assert zh_s.get("lc.settings.upgradeSelf") == "升级 LiveContainer 自身"
+              assert zh_s.get("lc.sources.batchInstall.action") == "一键安装"
+              assert zh_s.get("lc.sources.batchInstall.availableCount %lld") == "发现 %lld 款应用可安装"
+              assert zh_s.get("lc.sources.batchInstall.progress %lld %lld %@") == "正在安装 %lld/%lld：%@"
+              assert zh_s.get("lc.sources.batchInstall.completed %lld") == "已完成 %lld 款应用安装"
+              assert zh_s.get("lc.sources.batchUpdate.action") == "一键更新"
+              assert zh_s.get("lc.sources.batchUpdate.availableCount %lld") == "发现 %lld 款应用可更新"
               assert zh_s.get("lc.sources.batchUpdate.progress %lld %lld %@") == "正在更新 %lld/%lld：%@"
+              assert zh_s.get("lc.sources.batchUpdate.completed %lld") == "已完成 %lld 款应用更新"
+              host_jargon_keys = [
+                  k for k, v in zh_s.items()
+                  if isinstance(v, str) and "宿主" in v
+              ]
+              assert not host_jargon_keys, f"Unexpected '宿主' jargon in zh-Hans strings: {host_jargon_keys}"
               trailing_period_keys = [
                   k for k, v in zh_s.items()
                   if isinstance(v, str) and v.endswith("。")

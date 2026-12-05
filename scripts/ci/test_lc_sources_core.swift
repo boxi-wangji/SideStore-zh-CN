@@ -240,23 +240,102 @@ func runAllTests() throws {
     let afterReinstall = LCSourceDefaultSeeder.seedDefaultHomeSourceIfNeeded(standardDefaults: freshStd, appGroupDefaults: seedGrp)
     expect(afterReinstall == ["http://10.0.0.130:18766/source.json"], "Fresh primary container reinstall must seed default source")
 
-    // 7. Batch update candidate selection & multi-source deduplication
-    let batchInstalled: [String: LCInstalledAppRecord] = [
-        "app.californiaenglish.ios": LCInstalledAppRecord(bundleIdentifier: "app.californiaenglish.ios", shortVersion: "1.8.0", buildVersion: "11", isShared: true),
-        "com.boxiwangji.taskview": LCInstalledAppRecord(bundleIdentifier: "com.boxiwangji.taskview", shortVersion: "1.2.0", buildVersion: "6", isShared: true),
-        "com.boxiwangji.remotepc": LCInstalledAppRecord(bundleIdentifier: "com.boxiwangji.remotepc", shortVersion: "1.3.0", buildVersion: "5", isShared: true)
-    ]
-    let batchCandidates: [LCSourceBatchCandidate] = [
+    // 7. Full 4-state closed-loop batch install & batch update planner tests
+    let threeAppFeed: [LCSourceBatchCandidate] = [
         LCSourceBatchCandidate(bundleIdentifier: "app.californiaenglish.ios", remoteVersion: "1.8.0", remoteBuild: "11", hasDownloadURL: true),
         LCSourceBatchCandidate(bundleIdentifier: "com.boxiwangji.taskview", remoteVersion: "1.2.0", remoteBuild: "7", hasDownloadURL: true),
-        LCSourceBatchCandidate(bundleIdentifier: "com.boxiwangji.remotepc", remoteVersion: "1.4.0", remoteBuild: "6", hasDownloadURL: true),
-        LCSourceBatchCandidate(bundleIdentifier: "com.boxiwangji.uninstalled", remoteVersion: "1.0.0", remoteBuild: "1", hasDownloadURL: true),
-        LCSourceBatchCandidate(bundleIdentifier: "com.boxiwangji.taskview", remoteVersion: "1.2.0", remoteBuild: "8", hasDownloadURL: true)
+        LCSourceBatchCandidate(bundleIdentifier: "com.boxiwangji.remotepc", remoteVersion: "1.4.0", remoteBuild: "6", hasDownloadURL: true)
     ]
-    let selectedBatch = LCSourceBatchUpdatePlanner.selectUpdatableIndices(candidates: batchCandidates, installed: batchInstalled)
-    expect(selectedBatch == [4, 2], "Batch update planner must pick newest taskview (idx 4) and remotepc (idx 2), got \(selectedBatch)")
 
-    print("OK: All 35 LCSourceStateCore unit assertions passed!")
+    // 7a) Fresh state: all 3 apps uninstalled -> selectInstallableIndices == [0, 1, 2], selectUpdatableIndices == []
+    let emptyInstalled: [String: LCInstalledAppRecord] = [:]
+    expect(
+        LCSourceBatchUpdatePlanner.selectInstallableIndices(candidates: threeAppFeed, installed: emptyInstalled) == [0, 1, 2],
+        "Fresh state: all 3 uninstalled apps must be selected for 1-click install in display order [0, 1, 2]"
+    )
+    expect(
+        LCSourceBatchUpdatePlanner.selectUpdatableIndices(candidates: threeAppFeed, installed: emptyInstalled) == [],
+        "Fresh state: updatable indices must be empty"
+    )
+    for c in threeAppFeed {
+        expect(
+            LCSourceVersionComparator.evaluate(remoteVersion: c.remoteVersion, remoteBuild: c.remoteBuild, installed: nil) == .notInstalled,
+            "Fresh state: each app card state must be .notInstalled"
+        )
+    }
+
+    // 7b) All 3 installed at exact matching versions -> both planners return [], every card is .installed
+    let allThreeInstalled: [String: LCInstalledAppRecord] = [
+        "app.californiaenglish.ios": LCInstalledAppRecord(bundleIdentifier: "app.californiaenglish.ios", shortVersion: "1.8.0", buildVersion: "11", isShared: true),
+        "com.boxiwangji.taskview": LCInstalledAppRecord(bundleIdentifier: "com.boxiwangji.taskview", shortVersion: "1.2.0", buildVersion: "7", isShared: true),
+        "com.boxiwangji.remotepc": LCInstalledAppRecord(bundleIdentifier: "com.boxiwangji.remotepc", shortVersion: "1.4.0", buildVersion: "6", isShared: true)
+    ]
+    expect(
+        LCSourceBatchUpdatePlanner.selectInstallableIndices(candidates: threeAppFeed, installed: allThreeInstalled) == [],
+        "Installed up-to-date state: installable indices must be empty"
+    )
+    expect(
+        LCSourceBatchUpdatePlanner.selectUpdatableIndices(candidates: threeAppFeed, installed: allThreeInstalled) == [],
+        "Installed up-to-date state: updatable indices must be empty"
+    )
+    for c in threeAppFeed {
+        let state = LCSourceVersionComparator.evaluate(
+            remoteVersion: c.remoteVersion,
+            remoteBuild: c.remoteBuild,
+            installed: allThreeInstalled[LCSourceVersionComparator.normalizeBundleIdentifier(c.bundleIdentifier)]
+        )
+        if case .installed = state {
+            // expected
+        } else {
+            expect(false, "Installed up-to-date state: \(c.bundleIdentifier) must be .installed, got \(state)")
+        }
+    }
+
+    // 7c) Remote version or buildVersion bumped after pull-to-refresh -> flips to .updateAvailable, selectUpdatableIndices returns exact indices, selectInstallableIndices stays []
+    let refreshedFeedWithUpdates: [LCSourceBatchCandidate] = [
+        LCSourceBatchCandidate(bundleIdentifier: "app.californiaenglish.ios", remoteVersion: "1.8.0", remoteBuild: "11", hasDownloadURL: true),
+        LCSourceBatchCandidate(bundleIdentifier: "com.boxiwangji.taskview", remoteVersion: "1.2.0", remoteBuild: "8", hasDownloadURL: true), // buildVersion bumped 7 -> 8
+        LCSourceBatchCandidate(bundleIdentifier: "com.boxiwangji.remotepc", remoteVersion: "1.5.0", remoteBuild: "1", hasDownloadURL: true)  // shortVersion bumped 1.4.0 -> 1.5.0
+    ]
+    expect(
+        LCSourceVersionComparator.evaluate(remoteVersion: "1.2.0", remoteBuild: "8", installed: allThreeInstalled["com.boxiwangji.taskview"])
+            == .updateAvailable(installedVersion: "1.2.0", installedBuild: "7"),
+        "Refresh after buildVersion bump must flip card to .updateAvailable"
+    )
+    expect(
+        LCSourceVersionComparator.evaluate(remoteVersion: "1.5.0", remoteBuild: "1", installed: allThreeInstalled["com.boxiwangji.remotepc"])
+            == .updateAvailable(installedVersion: "1.4.0", installedBuild: "6"),
+        "Refresh after shortVersion bump must flip card to .updateAvailable"
+    )
+    expect(
+        LCSourceBatchUpdatePlanner.selectUpdatableIndices(candidates: refreshedFeedWithUpdates, installed: allThreeInstalled) == [1, 2],
+        "Refresh state: selectUpdatableIndices must return [1, 2]"
+    )
+    expect(
+        LCSourceBatchUpdatePlanner.selectInstallableIndices(candidates: refreshedFeedWithUpdates, installed: allThreeInstalled) == [],
+        "Refresh state: selectInstallableIndices must remain []"
+    )
+
+    // 7d) Mixed scenario + multi-source deduplication + missing downloadURL filtering
+    let mixedInstalled: [String: LCInstalledAppRecord] = [
+        "app.californiaenglish.ios": LCInstalledAppRecord(bundleIdentifier: "app.californiaenglish.ios", shortVersion: "1.8.0", buildVersion: "11", isShared: true),
+        "com.boxiwangji.taskview": LCInstalledAppRecord(bundleIdentifier: "com.boxiwangji.taskview", shortVersion: "1.2.0", buildVersion: "6", isShared: true)
+    ]
+    let mixedCandidates: [LCSourceBatchCandidate] = [
+        LCSourceBatchCandidate(bundleIdentifier: "app.californiaenglish.ios", remoteVersion: "1.8.0", remoteBuild: "11", hasDownloadURL: true), // idx 0: installed & up to date
+        LCSourceBatchCandidate(bundleIdentifier: "com.boxiwangji.taskview", remoteVersion: "1.2.0", remoteBuild: "7", hasDownloadURL: true),    // idx 1: updatable (superseded by idx 5)
+        LCSourceBatchCandidate(bundleIdentifier: "com.boxiwangji.remotepc", remoteVersion: "1.4.0", remoteBuild: "5", hasDownloadURL: true),    // idx 2: not installed (superseded by idx 6)
+        LCSourceBatchCandidate(bundleIdentifier: "com.boxiwangji.nodownload", remoteVersion: "1.0.0", remoteBuild: "1", hasDownloadURL: false), // idx 3: missing URL -> ignored
+        LCSourceBatchCandidate(bundleIdentifier: "com.boxiwangji.newtool", remoteVersion: "1.0.0", remoteBuild: "1", hasDownloadURL: true),     // idx 4: not installed
+        LCSourceBatchCandidate(bundleIdentifier: "com.boxiwangji.taskview", remoteVersion: "1.2.0", remoteBuild: "8", hasDownloadURL: true),    // idx 5: newest update for taskview
+        LCSourceBatchCandidate(bundleIdentifier: "COM.BOXIWANGJI.REMOTEPC", remoteVersion: "1.4.0", remoteBuild: "6", hasDownloadURL: true)     // idx 6: newest installable for remotepc
+    ]
+    let mixedUpdatable = LCSourceBatchUpdatePlanner.selectUpdatableIndices(candidates: mixedCandidates, installed: mixedInstalled)
+    let mixedInstallable = LCSourceBatchUpdatePlanner.selectInstallableIndices(candidates: mixedCandidates, installed: mixedInstalled)
+    expect(mixedUpdatable == [5], "Mixed planner updatable must pick newest taskview (idx 5), got \(mixedUpdatable)")
+    expect(mixedInstallable == [6, 4], "Mixed planner installable must pick newest remotepc (idx 6) then newtool (idx 4) in first-seen order, got \(mixedInstallable)")
+
+    print("OK: All LCSourceStateCore unit assertions (including 4-state closed-loop batch install/update) passed!")
 }
 
 @main

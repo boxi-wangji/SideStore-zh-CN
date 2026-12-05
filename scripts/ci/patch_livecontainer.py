@@ -951,9 +951,22 @@ public struct LCSourceBatchCandidate: Equatable {
 }
 
 public enum LCSourceBatchUpdatePlanner {
-    public static func selectUpdatableIndices(
+    private static func isNewerCandidate(_ lhs: LCSourceBatchCandidate, than rhs: LCSourceBatchCandidate) -> Bool {
+        let lhsVer = lhs.remoteVersion ?? "0"
+        let rhsVer = rhs.remoteVersion ?? "0"
+        let shortCmp = LCSourceVersionComparator.compareShortVersions(lhsVer, rhsVer)
+        if shortCmp != .orderedSame {
+            return shortCmp == .orderedDescending
+        }
+        let lhsBuild = lhs.remoteBuild ?? "0"
+        let rhsBuild = rhs.remoteBuild ?? "0"
+        return LCSourceVersionComparator.compareBuildVersions(lhsBuild, rhsBuild) == .orderedDescending
+    }
+
+    private static func selectIndices(
         candidates: [LCSourceBatchCandidate],
-        installed: [String: LCInstalledAppRecord]
+        installed: [String: LCInstalledAppRecord],
+        predicate: (LCSourceInstallState) -> Bool
     ) -> [Int] {
         var chosenByBundleID: [String: (index: Int, candidate: LCSourceBatchCandidate)] = [:]
         var orderedKeys: [String] = []
@@ -967,21 +980,10 @@ public enum LCSourceBatchUpdatePlanner {
                 remoteBuild: candidate.remoteBuild,
                 installed: installed[key]
             )
-            guard case .updateAvailable = state else { continue }
+            guard predicate(state) else { continue }
 
             if let existing = chosenByBundleID[key] {
-                let existingVer = existing.candidate.remoteVersion ?? "0"
-                let newVer = candidate.remoteVersion ?? "0"
-                let shortCmp = LCSourceVersionComparator.compareShortVersions(newVer, existingVer)
-                let isNewer: Bool
-                if shortCmp != .orderedSame {
-                    isNewer = (shortCmp == .orderedDescending)
-                } else {
-                    let existingBuild = existing.candidate.remoteBuild ?? "0"
-                    let newBuild = candidate.remoteBuild ?? "0"
-                    isNewer = (LCSourceVersionComparator.compareBuildVersions(newBuild, existingBuild) == .orderedDescending)
-                }
-                if isNewer {
+                if isNewerCandidate(candidate, than: existing.candidate) {
                     chosenByBundleID[key] = (index, candidate)
                 }
             } else {
@@ -991,6 +993,27 @@ public enum LCSourceBatchUpdatePlanner {
         }
 
         return orderedKeys.compactMap { chosenByBundleID[$0]?.index }
+    }
+
+    public static func selectInstallableIndices(
+        candidates: [LCSourceBatchCandidate],
+        installed: [String: LCInstalledAppRecord]
+    ) -> [Int] {
+        selectIndices(candidates: candidates, installed: installed) { state in
+            state == .notInstalled
+        }
+    }
+
+    public static func selectUpdatableIndices(
+        candidates: [LCSourceBatchCandidate],
+        installed: [String: LCInstalledAppRecord]
+    ) -> [Int] {
+        selectIndices(candidates: candidates, installed: installed) { state in
+            if case .updateAvailable = state {
+                return true
+            }
+            return false
+        }
     }
 }
 '''
@@ -2089,7 +2112,7 @@ def patch_settings_view(lc_root: Path) -> None:
                         Button {
                             LCUtils.triggerHostSelfUpdate()
                         } label: {
-                            Label("lc.sources.updateHost".loc, systemImage: "arrow.up.circle")
+                            Label("lc.settings.upgradeSelf".loc, systemImage: "arrow.up.circle")
                         }"""
 
     target_section = """                    } footer: {
@@ -2659,28 +2682,40 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
         }
     }
 
-    func updatableApps() -> [AltStoreSourceApp] {
-        var flatApps: [AltStoreSourceApp] = []
-        var candidates: [LCSourceBatchCandidate] = []
-        for item in sources {
-            guard let source = item.source else { continue }
-            for app in source.apps {
-                flatApps.append(app)
-                candidates.append(
-                    LCSourceBatchCandidate(
-                        bundleIdentifier: app.bundleIdentifier,
-                        remoteVersion: app.latestVersion?.version,
-                        remoteBuild: app.latestVersion?.buildVersion,
-                        hasDownloadURL: app.latestVersion?.downloadURL != nil
-                    )
-                )
-            }
+    private func planApps(
+        from apps: [AltStoreSourceApp],
+        selector: ([LCSourceBatchCandidate], [String: LCInstalledAppRecord]) -> [Int]
+    ) -> [AltStoreSourceApp] {
+        let candidates = apps.map { app in
+            LCSourceBatchCandidate(
+                bundleIdentifier: app.bundleIdentifier,
+                remoteVersion: app.latestVersion?.version,
+                remoteBuild: app.latestVersion?.buildVersion,
+                hasDownloadURL: app.latestVersion?.downloadURL != nil
+            )
         }
-        let selectedIndices = LCSourceBatchUpdatePlanner.selectUpdatableIndices(
-            candidates: candidates,
-            installed: installedApps
-        )
-        return selectedIndices.map { flatApps[$0] }
+        let selectedIndices = selector(candidates, installedApps)
+        return selectedIndices.map { apps[$0] }
+    }
+
+    func updatableApps() -> [AltStoreSourceApp] {
+        let allApps = sources.compactMap(\\.source).flatMap(\\.apps)
+        return planApps(from: allApps, selector: LCSourceBatchUpdatePlanner.selectUpdatableIndices)
+    }
+
+    func installableApps() -> [AltStoreSourceApp] {
+        let allApps = sources.compactMap(\\.source).flatMap(\\.apps)
+        return planApps(from: allApps, selector: LCSourceBatchUpdatePlanner.selectInstallableIndices)
+    }
+
+    func updatableApps(in item: SourceItem) -> [AltStoreSourceApp] {
+        guard let source = item.source else { return [] }
+        return planApps(from: source.apps, selector: LCSourceBatchUpdatePlanner.selectUpdatableIndices)
+    }
+
+    func installableApps(in item: SourceItem) -> [AltStoreSourceApp] {
+        guard let source = item.source else { return [] }
+        return planApps(from: source.apps, selector: LCSourceBatchUpdatePlanner.selectInstallableIndices)
     }
 
     func isSourceExpanded(_ url: URL) -> Bool {
@@ -2702,10 +2737,15 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
     }
 
     func refreshInstalledApps(sharedModel: SharedModel) {
+        let fm = FileManager.default
         var memoryRecords: [LCInstalledAppRecord] = []
         for app in (sharedModel.apps + sharedModel.hiddenApps) where !app.isBuiltInSideStore {
             let isShared = app.uiIsShared || app.appInfo.isShared
             if let bundlePath = app.appInfo.bundlePath(), !bundlePath.isEmpty {
+                guard fm.fileExists(atPath: bundlePath) else {
+                    continue
+                }
+                _ = app.appInfo.reloadBundleMetadata()
                 let folder = URL(fileURLWithPath: bundlePath)
                 let diskRecords = LCSourceVersionComparator.recordsFromAppBundle(
                     at: folder,
@@ -2724,7 +2764,7 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
                     LCInstalledAppRecord(
                         bundleIdentifier: bid,
                         shortVersion: ver,
-                        buildVersion: nil,
+                        buildVersion: app.buildVersion,
                         isShared: isShared
                     )
                 )
@@ -2808,29 +2848,30 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
     }
 
     private func refreshSource(url: URL) async {
+        refreshInstalledApps(sharedModel: DataManager.shared.model)
         guard let index = sources.firstIndex(where: { $0.url == url }) else {
             return
         }
         sources[index].isLoading = true
         sources[index].error = nil
-        let previousData = cachedData(for: url)
         do {
             let (source, data) = try await AltStoreSourceLoader.load(from: url)
             guard let sourceIndex = sources.firstIndex(where: { $0.url == url }) else {
                 return
             }
-            if let previousData, previousData == data, sources[sourceIndex].source != nil {
-                sources[sourceIndex].isLoading = false
-                return
-            }
             sources[sourceIndex].source = source
             sources[sourceIndex].isLoading = false
             storeCache(data, for: url)
+            refreshInstalledApps(sharedModel: DataManager.shared.model)
         } catch {
             if let sourceIndex = sources.firstIndex(where: { $0.url == url }) {
-                sources[sourceIndex].error = error.localizedDescription
+                let isCancelled = (error is CancellationError) || ((error as? URLError)?.code == .cancelled)
+                if !(isCancelled && sources[sourceIndex].source != nil) {
+                    sources[sourceIndex].error = error.localizedDescription
+                }
                 sources[sourceIndex].isLoading = false
             }
+            refreshInstalledApps(sharedModel: DataManager.shared.model)
         }
     }"""
 
@@ -2878,9 +2919,19 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
             let source = try decode(from: data, baseURL: url)
             return (source, data)
         }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
-        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
-        let (data, response) = try await URLSession.shared.data(for: request)"""
+        let config = URLSessionConfiguration.ephemeral
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        config.urlCache = nil
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 30
+        let session = URLSession(configuration: config)
+        defer {
+            session.finishTasksAndInvalidate()
+        }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 20)
+        request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
+        request.setValue("no-cache", forHTTPHeaderField: "Pragma")
+        let (data, response) = try await session.data(for: request)"""
 
     target_loader = """        let apps = (response.apps ?? []).compactMap { appResponse in
             buildApp(from: appResponse, baseURL: baseURL, fallbackTint: response.tintColor)
@@ -3119,18 +3170,24 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
                 }
             }"""
 
-    replacement_view = """struct LCSourcesView: View {
+    replacement_view = """fileprivate enum LCSourceBatchActionMode: Equatable {
+    case installAll
+    case updateAll
+}
+
+struct LCSourcesView: View {
+    typealias BatchActionMode = LCSourceBatchActionMode
+
     @StateObject private var viewModel = AltStoreSourcesViewModel()
     @State private var errorMessage: String?
     @State private var sourcePendingRemoval: AltStoreSourcesViewModel.SourceItem?
-    @State private var appPendingReinstall: AltStoreSourceApp?
     @ObservedObject public var searchContext: SearchContext = SearchContext()
     @State private var isManagingSources = false
     @State private var installingBundleID: String?
     @State private var installProgressVisible = false
     @State private var installProgressPercentage: Float = 0.0
     @State private var installObserver: NSKeyValueObservation?
-    @State private var isBatchUpdating = false
+    @State private var activeBatchMode: BatchActionMode?
     @State private var batchCurrentIndex = 0
     @State private var batchTotalCount = 0
     @State private var batchCurrentAppName = ""
@@ -3140,6 +3197,10 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
     @EnvironmentObject private var downloadHelper: DownloadHelper
 
     @State private var isViewAppeared = false
+
+    private var isBusyInstalling: Bool {
+        activeBatchMode != nil || installingBundleID != nil || sharedModel.isInstallingApp
+    }
 
     var body: some View {
         NavigationView {
@@ -3163,31 +3224,29 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
                             }
                             .buttonStyle(.borderedProminent)
                             .clipShape(Capsule())
-                            if sharedModel.multiLCStatus != 2 {
-                                Button {
-                                    LCUtils.triggerHostSelfUpdate()
-                                } label: {
-                                    Label("lc.sources.updateHost".loc, systemImage: "arrow.up.circle")
-                                        .font(.footnote.weight(.medium))
-                                }
-                            }
                         }
                         .padding()
                         .frame(maxWidth: .infinity, minHeight: 360, alignment: .center)
                     } else {
                         LazyVStack(spacing: 16) {
                             let updatableItems = viewModel.updatableApps()
-                            if sharedModel.multiLCStatus != 2 && (isBatchUpdating || !updatableItems.isEmpty || batchResultMessage != nil) {
-                                LCSourceBatchUpdateHeaderBar(
+                            let installableItems = viewModel.installableApps()
+                            if sharedModel.multiLCStatus != 2
+                                && (activeBatchMode != nil || !updatableItems.isEmpty || !installableItems.isEmpty || batchResultMessage != nil) {
+                                LCSourceBatchActionHeaderBar(
                                     updatableCount: updatableItems.count,
-                                    isBatchUpdating: isBatchUpdating,
+                                    installableCount: installableItems.count,
+                                    activeMode: activeBatchMode,
                                     currentIndex: batchCurrentIndex,
                                     totalCount: batchTotalCount,
                                     currentAppName: batchCurrentAppName,
                                     resultMessage: batchResultMessage,
-                                    isBusy: sharedModel.isInstallingApp || installingBundleID != nil || isBatchUpdating,
+                                    isBusy: isBusyInstalling,
+                                    onInstallAll: {
+                                        Task { await performBatchAction(apps: installableItems, mode: .installAll) }
+                                    },
                                     onUpdateAll: {
-                                        Task { await performBatchUpdate(apps: updatableItems) }
+                                        Task { await performBatchAction(apps: updatableItems, mode: .updateAll) }
                                     }
                                 )
                                 .padding(.horizontal)
@@ -3195,16 +3254,29 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
 
                             ForEach(viewModel.sources, id: \\.id) { item in
                                 let apps = filteredApps(for: item)
+                                let sectionUpdatable = viewModel.updatableApps(in: item)
+                                let sectionInstallable = viewModel.installableApps(in: item)
                                 AltStoreSourceSectionView(
                                     item: item,
                                     filteredApps: apps,
                                     isFiltering: isFiltering,
                                     isExpanded: viewModel.isSourceExpanded(item.url),
+                                    canBatchManage: sharedModel.multiLCStatus != 2,
+                                    isBusy: isBusyInstalling,
+                                    sourceUpdatableApps: sectionUpdatable,
+                                    sourceInstallableApps: sectionInstallable,
                                     installStateProvider: { viewModel.installState(for: $0) },
                                     installingBundleID: installingBundleID,
+                                    onInstallAllInSource: {
+                                        Task { await performBatchAction(apps: sectionInstallable, mode: .installAll) }
+                                    },
+                                    onUpdateAllInSource: {
+                                        Task { await performBatchAction(apps: sectionUpdatable, mode: .updateAll) }
+                                    },
                                     onAddSource: { isManagingSources = true },
-                                    onUpdateHost: { LCUtils.triggerHostSelfUpdate() },
-                                    onRefresh: { Task { await viewModel.refreshSource(item) } },
+                                    onRefresh: {
+                                        Task { await Task { @MainActor in await viewModel.refreshSource(item) }.value }
+                                    },
                                     onInstall: handleAppAction(app:),
                                     onRemove: { sourcePendingRemoval = item },
                                     toggleExpanded: { toggleExpansion(for: item.url) }
@@ -3229,12 +3301,16 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
                 }
                 .background(
                     LCScrollViewPullRefreshSupport {
-                        await viewModel.refreshAllSources()
+                        await Task { @MainActor in
+                            await viewModel.refreshAllSources()
+                        }.value
                     }
                 )
             }
             .refreshable {
-                await viewModel.refreshAllSources()
+                await Task { @MainActor in
+                    await viewModel.refreshAllSources()
+                }.value
             }
             .navigationBarProgressBar(show: $installProgressVisible, progress: $installProgressPercentage)
             .navigationTitle("lc.tabView.sources".loc)"""
@@ -3266,39 +3342,7 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
             handleURL(url: link)
         }"""
 
-    replacement_lifecycle = """        .alert(
-            appPendingReinstall.map { "lc.sources.reinstall.title %@".localizeWithFormat($0.name) } ?? "",
-            isPresented: Binding<Bool>(
-                get: { appPendingReinstall != nil },
-                set: { if !$0 { appPendingReinstall = nil } }
-            )
-        ) {
-            Button("lc.sources.reinstall.confirm".loc) {
-                if let target = appPendingReinstall {
-                    appPendingReinstall = nil
-                    Task { await performSourceInstall(app: target, silentOverwrite: true) }
-                }
-            }
-            Button("lc.common.cancel".loc, role: .cancel) {
-                appPendingReinstall = nil
-            }
-        } message: {
-            if let target = appPendingReinstall {
-                let versionDisplay: String = {
-                    switch viewModel.installState(for: target) {
-                    case let .installed(ver, build), let .updateAvailable(ver, build):
-                        return LCSourceVersionComparator.formatVersion(shortVersion: ver, buildVersion: build)
-                    case .notInstalled:
-                        return LCSourceVersionComparator.formatVersion(
-                            shortVersion: target.latestVersion?.version,
-                            buildVersion: target.latestVersion?.buildVersion
-                        )
-                    }
-                }()
-                Text("lc.sources.reinstall.message %@".localizeWithFormat(versionDisplay))
-            }
-        }
-        .onAppear {
+    replacement_lifecycle = """        .onAppear {
             viewModel.refreshInstalledApps(sharedModel: sharedModel)
             if sharedModel.selectedTab == .sources {
                 viewModel.loadSourcesIfNeeded()
@@ -3358,7 +3402,13 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
 
     replacement_actions = """    @MainActor
     private func handleAppAction(app: AltStoreSourceApp) {
-        guard !isBatchUpdating && installingBundleID == nil && !sharedModel.isInstallingApp else {
+        switch viewModel.installState(for: app) {
+        case .installed:
+            return
+        case .notInstalled, .updateAvailable:
+            break
+        }
+        guard !isBusyInstalling else {
             errorMessage = "lc.sources.installInProgress".loc
             return
         }
@@ -3366,14 +3416,7 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
             errorMessage = "lc.sources.error.missingDownload".loc
             return
         }
-        switch viewModel.installState(for: app) {
-        case .notInstalled:
-            Task { await performSourceInstall(app: app, silentOverwrite: false) }
-        case .updateAvailable:
-            Task { await performSourceInstall(app: app, silentOverwrite: true) }
-        case .installed:
-            appPendingReinstall = app
-        }
+        Task { await performSourceInstall(app: app, silentOverwrite: true) }
     }
 
     @MainActor
@@ -3411,7 +3454,7 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
             errorMessage = "lc.appList.manageInPrimaryTip".loc
             return
         }
-        guard !isBatchUpdating && !sharedModel.isInstallingApp && installingBundleID == nil else {
+        guard !isBusyInstalling else {
             errorMessage = "lc.sources.installInProgress".loc
             return
         }
@@ -3425,6 +3468,8 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
             return
         }
 
+        _ = LCSideStoreCertAutoSync.syncIfNeeded()
+        batchResultMessage = nil
         let targetKey = LCSourceVersionComparator.normalizeBundleIdentifier(app.bundleIdentifier)
         sharedModel.isInstallingApp = true
         installingBundleID = targetKey
@@ -3478,7 +3523,7 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
     }
 
     @MainActor
-    private func performBatchUpdate(apps: [AltStoreSourceApp]) async {
+    private func performBatchAction(apps: [AltStoreSourceApp], mode: BatchActionMode) async {
         guard sharedModel.multiLCStatus != 2 else {
             errorMessage = "lc.appList.manageInPrimaryTip".loc
             return
@@ -3486,13 +3531,13 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
         guard !apps.isEmpty else {
             return
         }
-        guard !isBatchUpdating && !sharedModel.isInstallingApp && installingBundleID == nil else {
+        guard !isBusyInstalling else {
             errorMessage = "lc.sources.installInProgress".loc
             return
         }
 
         _ = LCSideStoreCertAutoSync.syncIfNeeded()
-        isBatchUpdating = true
+        activeBatchMode = mode
         batchResultMessage = nil
         batchTotalCount = apps.count
         batchCurrentIndex = 0
@@ -3515,10 +3560,12 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
             installProgressPercentage = baseFraction
 
             guard let downloadURL = app.latestVersion?.downloadURL else {
+                installingBundleID = nil
                 failureMessages.append("\\(app.name): \\("lc.sources.error.missingDownload".loc)")
                 continue
             }
             if let busyReason = preflightContainerNotRunning(for: app.bundleIdentifier) {
+                installingBundleID = nil
                 failureMessages.append("\\(app.name): \\(busyReason)")
                 continue
             }
@@ -3551,31 +3598,37 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
                     silentOverwrite: true
                 )
                 installObserver = nil
+                installingBundleID = nil
                 try? fm.removeItem(at: tempIpaURL)
                 succeededCount += 1
                 viewModel.refreshInstalledApps(sharedModel: sharedModel)
             } catch {
                 installObserver = nil
+                installingBundleID = nil
                 try? fm.removeItem(at: tempIpaURL)
                 failureMessages.append("\\(app.name): \\(error.localizedDescription)")
+                viewModel.refreshInstalledApps(sharedModel: sharedModel)
             }
         }
 
         installProgressPercentage = 1.0
         installingBundleID = nil
         installObserver = nil
-        isBatchUpdating = false
+        activeBatchMode = nil
         sharedModel.isInstallingApp = false
         installProgressVisible = false
         viewModel.refreshInstalledApps(sharedModel: sharedModel)
 
         if failureMessages.isEmpty {
-            let doneMsg = String.localizedStringWithFormat("lc.sources.batchUpdate.completed %lld".loc, Int64(succeededCount))
+            let doneKey = (mode == .installAll)
+                ? "lc.sources.batchInstall.completed %lld"
+                : "lc.sources.batchUpdate.completed %lld"
+            let doneMsg = String.localizedStringWithFormat(doneKey.loc, Int64(succeededCount))
             withAnimation(.easeInOut(duration: 0.2)) {
                 batchResultMessage = doneMsg
             }
             Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 2_600_000_000)
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
                 if batchResultMessage == doneMsg {
                     withAnimation(.easeInOut(duration: 0.2)) {
                         batchResultMessage = nil
@@ -3583,13 +3636,26 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
                 }
             }
         } else {
+            let partialKey = (mode == .installAll)
+                ? "lc.sources.batchInstall.partial %lld %lld"
+                : "lc.sources.batchUpdate.partial %lld %lld"
             let partialMsg = String.localizedStringWithFormat(
-                "lc.sources.batchUpdate.partial %lld %lld".loc,
+                partialKey.loc,
                 Int64(succeededCount),
                 Int64(failureMessages.count)
             )
-            batchResultMessage = partialMsg
+            withAnimation(.easeInOut(duration: 0.2)) {
+                batchResultMessage = partialMsg
+            }
             errorMessage = failureMessages.prefix(3).joined(separator: "\\n")
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 3_500_000_000)
+                if batchResultMessage == partialMsg {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        batchResultMessage = nil
+                    }
+                }
+            }
         }
     }
 
@@ -3936,27 +4002,34 @@ private struct LCSourceAppBanner: View {
     }
 }"""
 
-    replacement_section_and_banner = """private struct LCSourceBatchUpdateHeaderBar: View {
+    replacement_section_and_banner = """private struct LCSourceBatchActionHeaderBar: View {
     let updatableCount: Int
-    let isBatchUpdating: Bool
+    let installableCount: Int
+    let activeMode: LCSourceBatchActionMode?
     let currentIndex: Int
     let totalCount: Int
     let currentAppName: String
     let resultMessage: String?
     let isBusy: Bool
+    let onInstallAll: () -> Void
     let onUpdateAll: () -> Void
 
     private let accentFill = Color(red: 0x00 / 255.0, green: 0xDC / 255.0, blue: 0x82 / 255.0)
     private let accentInk = Color(red: 0x04 / 255.0, green: 0x12 / 255.0, blue: 0x0B / 255.0)
+    private let secondaryFill = Color(red: 0x1C / 255.0, green: 0x26 / 255.0, blue: 0x21 / 255.0)
+    private let secondaryText = Color(red: 0xD5 / 255.0, green: 0xE6 / 255.0, blue: 0xDD / 255.0)
 
     var body: some View {
-        HStack(spacing: 12) {
-            if isBatchUpdating {
+        HStack(spacing: 10) {
+            if let activeMode {
                 ProgressView()
                     .tint(accentFill)
+                let progressKey = (activeMode == .installAll)
+                    ? "lc.sources.batchInstall.progress %lld %lld %@"
+                    : "lc.sources.batchUpdate.progress %lld %lld %@"
                 Text(
                     String.localizedStringWithFormat(
-                        "lc.sources.batchUpdate.progress %lld %lld %@".loc,
+                        progressKey.loc,
                         Int64(currentIndex),
                         Int64(max(totalCount, 1)),
                         currentAppName
@@ -3965,8 +4038,16 @@ private struct LCSourceAppBanner: View {
                 .font(.subheadline.weight(.semibold))
                 .lineLimit(1)
                 Spacer(minLength: 0)
+            } else if let resultMessage {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundColor(accentFill)
+                Text(resultMessage)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                Spacer(minLength: 0)
             } else if updatableCount > 0 {
-                Image(systemName: "arrow.down.circle.fill")
+                Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
                     .font(.system(size: 18, weight: .semibold))
                     .foregroundColor(accentFill)
                 Text(
@@ -3977,31 +4058,61 @@ private struct LCSourceAppBanner: View {
                 )
                 .font(.subheadline.weight(.semibold))
                 .lineLimit(1)
-                Spacer(minLength: 8)
+                .minimumScaleFactor(0.85)
+                Spacer(minLength: 6)
+                if installableCount > 0 {
+                    Button(action: onInstallAll) {
+                        Text("lc.sources.batchInstall.action".loc)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(secondaryText)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 32)
+                    }
+                    .buttonStyle(BasicButtonStyle())
+                    .disabled(isBusy)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .background(Capsule().fill(secondaryFill))
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8))
+                    .clipShape(Capsule())
+                }
                 Button(action: onUpdateAll) {
-                    Text(
-                        String.localizedStringWithFormat(
-                            "lc.sources.batchUpdate.button %lld".loc,
-                            Int64(updatableCount)
-                        )
-                    )
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundColor(accentInk)
-                    .padding(.horizontal, 14)
-                    .frame(minHeight: 32)
+                    Text("lc.sources.batchUpdate.action".loc)
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(accentInk)
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 32)
                 }
                 .buttonStyle(BasicButtonStyle())
                 .disabled(isBusy)
+                .fixedSize(horizontal: true, vertical: false)
                 .background(Capsule().fill(accentFill))
                 .clipShape(Capsule())
-            } else if let resultMessage {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 17, weight: .semibold))
+            } else if installableCount > 0 {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.system(size: 18, weight: .semibold))
                     .foregroundColor(accentFill)
-                Text(resultMessage)
-                    .font(.subheadline.weight(.medium))
-                    .lineLimit(1)
-                Spacer(minLength: 0)
+                Text(
+                    String.localizedStringWithFormat(
+                        "lc.sources.batchInstall.availableCount %lld".loc,
+                        Int64(installableCount)
+                    )
+                )
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                Spacer(minLength: 8)
+                Button(action: onInstallAll) {
+                    Text("lc.sources.batchInstall.action".loc)
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(accentInk)
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 32)
+                }
+                .buttonStyle(BasicButtonStyle())
+                .disabled(isBusy)
+                .fixedSize(horizontal: true, vertical: false)
+                .background(Capsule().fill(accentFill))
+                .clipShape(Capsule())
             }
         }
         .padding(.horizontal, 14)
@@ -4084,7 +4195,8 @@ private enum LCSourceDirectDownloader {
     static func download(from url: URL, to destinationURL: URL, onProgress: @escaping (Float) -> Void) async throws {
         try await withUnsafeThrowingContinuation { (continuation: UnsafeContinuation<Void, Error>) in
             let config = URLSessionConfiguration.ephemeral
-            config.requestCachePolicy = .reloadIgnoringLocalCacheData
+            config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            config.urlCache = nil
             config.timeoutIntervalForRequest = 60
             config.timeoutIntervalForResource = 300
             let delegate = Delegate(
@@ -4095,8 +4207,9 @@ private enum LCSourceDirectDownloader {
                 }
             )
             let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60)
-            request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 60)
+            request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
+            request.setValue("no-cache", forHTTPHeaderField: "Pragma")
             session.downloadTask(with: request).resume()
         }
     }
@@ -4107,10 +4220,15 @@ private struct AltStoreSourceSectionView: View {
     let filteredApps: [AltStoreSourceApp]
     let isFiltering: Bool
     let isExpanded: Bool
+    let canBatchManage: Bool
+    let isBusy: Bool
+    let sourceUpdatableApps: [AltStoreSourceApp]
+    let sourceInstallableApps: [AltStoreSourceApp]
     let installStateProvider: (AltStoreSourceApp) -> LCSourceInstallState
     let installingBundleID: String?
+    let onInstallAllInSource: () -> Void
+    let onUpdateAllInSource: () -> Void
     let onAddSource: () -> Void
-    let onUpdateHost: () -> Void
     let onRefresh: () -> Void
     let onInstall: (AltStoreSourceApp) -> Void
     let onRemove: () -> Void
@@ -4138,9 +4256,28 @@ private struct AltStoreSourceSectionView: View {
                             .scaleEffect(0.85)
                     }
                     Menu {
+                        if canBatchManage {
+                            if !sourceUpdatableApps.isEmpty {
+                                Button(
+                                    "lc.sources.batchUpdate.action".loc,
+                                    systemImage: "arrow.triangle.2.circlepath.circle",
+                                    action: onUpdateAllInSource
+                                )
+                                .disabled(isBusy)
+                            }
+                            if !sourceInstallableApps.isEmpty {
+                                Button(
+                                    "lc.sources.batchInstall.action".loc,
+                                    systemImage: "arrow.down.circle",
+                                    action: onInstallAllInSource
+                                )
+                                .disabled(isBusy)
+                            }
+                            if !sourceUpdatableApps.isEmpty || !sourceInstallableApps.isEmpty {
+                                Divider()
+                            }
+                        }
                         Button("lc.sources.addSource".loc, systemImage: "plus", action: onAddSource)
-                        Button("lc.sources.updateHost".loc, systemImage: "arrow.up.circle", action: onUpdateHost)
-                        Divider()
                         Button("lc.sources.refresh".loc, systemImage: "arrow.clockwise", action: onRefresh)
                         Button("lc.sources.removeSource".loc, systemImage: "trash", role: .destructive, action: onRemove)
                     } label: {
@@ -4188,6 +4325,7 @@ private struct AltStoreSourceSectionView: View {
                             source: source,
                             installState: installStateProvider(app),
                             isInstalling: installingBundleID == normalizedID,
+                            isBusy: isBusy,
                             installAction: onInstall
                         )
                     }
@@ -4218,10 +4356,18 @@ private struct LCSourceAppBanner: View {
     let source: AltStoreSource
     let installState: LCSourceInstallState
     let isInstalling: Bool
+    let isBusy: Bool
     let installAction: (AltStoreSourceApp) -> Void
 
     @AppStorage("dynamicColors") private var dynamicColors = true
     @Environment(\\.colorScheme) var colorScheme
+
+    private var isAlreadyInstalled: Bool {
+        if case .installed = installState {
+            return true
+        }
+        return false
+    }
 
     private var primaryColor: Color {
         guard dynamicColors else { return Color("FontColor") }
@@ -4291,7 +4437,7 @@ private struct LCSourceAppBanner: View {
     private var buttonTextColor: Color {
         switch installState {
         case .installed:
-            return Color(red: 0xA8 / 255.0, green: 0xBD / 255.0, blue: 0xB2 / 255.0)
+            return Color(red: 0x8E / 255.0, green: 0xA4 / 255.0, blue: 0x98 / 255.0)
         case .updateAvailable:
             return Color(red: 0x04 / 255.0, green: 0x12 / 255.0, blue: 0x0B / 255.0)
         case .notInstalled:
@@ -4368,7 +4514,8 @@ private struct LCSourceAppBanner: View {
                 .frame(minWidth: 72, minHeight: 32)
             }
             .buttonStyle(BasicButtonStyle())
-            .disabled(isInstalling)
+            .disabled(isInstalling || isAlreadyInstalled || isBusy)
+            .allowsHitTesting(!isInstalling && !isAlreadyInstalled && !isBusy)
             .fixedSize(horizontal: true, vertical: false)
             .background(
                 Capsule().fill(buttonFillColor)
@@ -4800,7 +4947,7 @@ def patch_xcstrings(lc_root: Path) -> None:
 
     # 1. Fill upstream keys missing zh-Hans
     existing_zh_additions = {
-        "lc.appSettings.classicModeDesc": "（实验性）引导系统以合适分辨率显示应用。在 iPadOS 上，如果应用不原生支持 iPad，将以 iPhone 模式显示。",
+        "lc.appSettings.classicModeDesc": "（实验性）引导系统以合适分辨率显示应用，在 iPadOS 上若应用不原生支持 iPad 将以 iPhone 模式显示",
         "lc.appSettings.selected32BitEmulator": "32 位模拟器",
         "lc.settings.selected32BitEmulator": "默认 32 位模拟器",
     }
@@ -4810,8 +4957,15 @@ def patch_xcstrings(lc_root: Path) -> None:
         if "zh-Hans" not in locs:
             locs["zh-Hans"] = {"stringUnit": {"state": "translated", "value": zh_val}}
 
+    strings.pop("lc.sources.updateHost", None)
+    strings.pop("lc.sources.batchUpdate.button %lld", None)
+
     # 2. Add new auto-share & batch-share keys (en + zh-Hans)
     new_entries = {
+        "lc.settings.upgradeSelf": (
+            "Upgrade LiveContainer App",
+            "升级 LiveContainer 自身",
+        ),
         "lc.settings.autoConvertToSharedApp": (
             "Auto-Convert New Apps to Shared",
             "新装 App 默认转为共享 App",
@@ -4830,23 +4984,23 @@ def patch_xcstrings(lc_root: Path) -> None:
         ),
         "lc.settings.multiLC.convertAllPrivateConfirm %lld": (
             "Convert %lld private app(s) to Shared Apps for multiple LiveContainers and multitasking? Running apps will be skipped automatically.",
-            "即将把现有的 %lld 个私有 App 全部转为共享 App，供多 LiveContainer 与多任务直接使用。运行中的 App 将自动跳过。",
+            "即将把现有的 %lld 个私有 App 全部转为共享 App，供多 LiveContainer 与多任务直接使用，运行中的 App 将自动跳过",
         ),
         "lc.settings.multiLC.convertAllPrivateResult %lld %lld": (
             "Converted %lld app(s) to Shared App, skipped %lld.",
-            "已转换 %lld 个为共享 App，跳过 %lld 个。",
+            "已转换 %lld 个为共享 App，跳过 %lld 个",
         ),
         "lc.settings.multiLC.convertAllPrivateResultNone": (
             "No private apps need to be converted. All apps are already Shared Apps.",
-            "当前没有需要转换的私有 App，所有 App 均已为共享 App。",
+            "当前没有需要转换的私有 App，所有 App 均已为共享 App",
         ),
         "lc.settings.multiLC.sharedAppUnavailable": (
             "App Group is unavailable. Please install LiveContainer via SideStore, AltStore, or a certificate with App Group enabled.",
-            "当前 App Group 不可用，请确认已通过 SideStore、AltStore 或开启 App Group 的证书安装 LiveContainer。",
+            "当前 App Group 不可用，请确认已通过 SideStore、AltStore 或开启 App Group 的证书安装 LiveContainer",
         ),
         "lc.settings.multiLC.cannotConvertBuiltinSideStore": (
             "Built-in SideStore cannot be converted to a Shared App.",
-            "内置 SideStore 不可转换为共享 App。",
+            "内置 SideStore 不可转换为共享 App",
         ),
         "lc.appDelete.deleteApp": (
             "Delete App",
@@ -4858,19 +5012,19 @@ def patch_xcstrings(lc_root: Path) -> None:
         ),
         "lc.appDelete.sharedHasData": (
             "This is a Shared App. Deleting it removes the app from both the primary LiveContainer and LiveContainer2. Choose whether to keep user data.",
-            "这是共享 App，删除后主 LiveContainer 与 LiveContainer2 都将移除此应用。请选择是否保留用户数据。",
+            "这是共享 App，删除后主 LiveContainer 与 LiveContainer2 都将移除此应用，请选择是否保留用户数据",
         ),
         "lc.appDelete.privateHasData": (
             "Choose whether to delete only the app, or permanently delete the app together with its user data.",
-            "请选择仅删除应用本体，或连同用户数据一起彻底删除。",
+            "请选择仅删除应用本体，或连同用户数据一起彻底删除",
         ),
         "lc.appDelete.sharedNoData": (
             "This is a Shared App. Deleting it removes the app from both the primary LiveContainer and LiveContainer2.",
-            "这是共享 App，删除后主 LiveContainer 与 LiveContainer2 都将移除此应用。",
+            "这是共享 App，删除后主 LiveContainer 与 LiveContainer2 都将移除此应用",
         ),
         "lc.appDelete.privateNoData": (
             "This will delete the app.",
-            "将删除此应用。",
+            "将删除此应用",
         ),
         "lc.appDelete.keepData": (
             "Delete App (Keep Data)",
@@ -4890,7 +5044,7 @@ def patch_xcstrings(lc_root: Path) -> None:
         ),
         "lc.appUpgrade.message %@ %@": (
             "Current version %@, new package version %@. Overwrite upgrade now? User data and the shared state will be kept.",
-            "当前版本 %@，新安装包版本 %@。是否直接覆盖升级？（将保留原有用户数据与共享状态）",
+            "当前版本 %@，新安装包版本 %@，是否直接覆盖升级？（将保留原有用户数据与共享状态）",
         ),
         "lc.appUpgrade.overwrite": (
             "Overwrite Upgrade",
@@ -4902,7 +5056,7 @@ def patch_xcstrings(lc_root: Path) -> None:
         ),
         "lc.appUpgrade.destExists": (
             "Another app already occupies this install location in the shared folder, so the overwrite upgrade cannot continue.",
-            "共享目录里已有其他 App 占用该安装位置，无法覆盖升级。",
+            "共享目录里已有其他 App 占用该安装位置，无法覆盖升级",
         ),
         "lc.sources.addSource": (
             "Add Source",
@@ -4944,17 +5098,33 @@ def patch_xcstrings(lc_root: Path) -> None:
             "Another installation or update is currently in progress",
             "当前已有安装或更新任务正在进行，请稍候",
         ),
-        "lc.sources.updateHost": (
-            "Update LiveContainer Host",
-            "更新 LiveContainer 宿主",
+        "lc.sources.batchInstall.availableCount %lld": (
+            "%lld app(s) available to install",
+            "发现 %lld 款应用可安装",
+        ),
+        "lc.sources.batchInstall.action": (
+            "Install All",
+            "一键安装",
+        ),
+        "lc.sources.batchInstall.progress %lld %lld %@": (
+            "Installing %lld/%lld: %@",
+            "正在安装 %lld/%lld：%@",
+        ),
+        "lc.sources.batchInstall.completed %lld": (
+            "Installed %lld app(s)",
+            "已完成 %lld 款应用安装",
+        ),
+        "lc.sources.batchInstall.partial %lld %lld": (
+            "Installed %lld app(s), %lld failed",
+            "已安装 %lld 款，%lld 款失败",
         ),
         "lc.sources.batchUpdate.availableCount %lld": (
             "%lld update(s) available",
             "发现 %lld 款应用可更新",
         ),
-        "lc.sources.batchUpdate.button %lld": (
-            "Update All (%lld)",
-            "一键更新 (%lld)",
+        "lc.sources.batchUpdate.action": (
+            "Update All",
+            "一键更新",
         ),
         "lc.sources.batchUpdate.progress %lld %lld %@": (
             "Updating %lld/%lld: %@",
@@ -4971,6 +5141,10 @@ def patch_xcstrings(lc_root: Path) -> None:
     }
 
     for key, (en_val, zh_val) in new_entries.items():
+        if "。" in zh_val:
+            raise RuntimeError(f"Forbidden Chinese period in custom zh-Hans entry {key}: {zh_val}")
+        if "宿主" in zh_val:
+            raise RuntimeError(f"Forbidden '宿主' jargon in custom zh-Hans entry {key}: {zh_val}")
         strings[key] = {
             "extractionState": "manual",
             "localizations": {
@@ -4979,11 +5153,14 @@ def patch_xcstrings(lc_root: Path) -> None:
             },
         }
 
-    # Remove trailing Chinese full-stop '。' across all zh-Hans strings globally
-    for entry in strings.values():
+    # Remove trailing Chinese full-stop '。' and forbid '宿主' across all zh-Hans strings globally
+    for k, entry in strings.items():
         zh_unit = entry.get("localizations", {}).get("zh-Hans", {}).get("stringUnit")
-        if zh_unit and isinstance(zh_unit.get("value"), str) and zh_unit["value"].endswith("。"):
-            zh_unit["value"] = zh_unit["value"].rstrip("。")
+        if zh_unit and isinstance(zh_unit.get("value"), str):
+            if zh_unit["value"].endswith("。"):
+                zh_unit["value"] = zh_unit["value"].rstrip("。")
+            if "宿主" in zh_unit["value"]:
+                raise RuntimeError(f"Forbidden '宿主' jargon found in key {k}: {zh_unit['value']}")
 
     missing_zh = [
         k for k, v in strings.items()
