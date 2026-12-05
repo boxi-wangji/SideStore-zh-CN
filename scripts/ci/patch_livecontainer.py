@@ -60,7 +60,7 @@ def patch_utils_extensions(lc_root: Path) -> None:
     public static let hostSelfUpdateInstallURLString = "sidestore://install?url=http%3A%2F%2F10.0.0.130%3A18766%2Fhost%2Flivecontainer-sidestore.ipa"
 
     @MainActor
-    public static func triggerHostSelfUpdate(delegate: LCAppModelDelegate? = nil) {
+    static func triggerHostSelfUpdate(delegate: LCAppModelDelegate? = nil) {
         if UserDefaults.sideStoreExist() {
             let model = DataManager.shared.model
             let resolvedDelegate = delegate

@@ -68,14 +68,14 @@ jobs:
         run: |
           set -euo pipefail
           REUSED="false"
-          if [ "${{ inputs.clean_cache }}" != "true" ] && git cat-file -e aac575b3^{commit} 2>/dev/null; then
-            if git diff --quiet aac575b3..HEAD -- SideStore AltStore Shared SideBackup AltWidget Dependencies Makefile Build.xcconfig; then
-              echo "SideStore sources unchanged since aac575b3; attempting to reuse green Run 47351148038 SideStore-zh-CN.ipa..."
+          if [ "${{ inputs.clean_cache }}" != "true" ] && git cat-file -e 3af4f6f3^{commit} 2>/dev/null; then
+            if git diff --quiet 3af4f6f3..HEAD -- SideStore AltStore Shared SideBackup AltWidget Dependencies Makefile Build.xcconfig; then
+              echo "SideStore sources unchanged since 3af4f6f3; attempting to reuse green Run 47498711641 SideStore-zh-CN.ipa..."
               rm -f SideStore-zh-CN.ipa
-              if gh run download 47351148038 -R "${{ github.repository }}" -n "SideStore-zh-CN.ipa" -D . && test -s SideStore-zh-CN.ipa && unzip -t SideStore-zh-CN.ipa >/dev/null; then
+              if gh run download 47498711641 -R "${{ github.repository }}" -n "SideStore-zh-CN.ipa" -D . && test -s SideStore-zh-CN.ipa && unzip -t SideStore-zh-CN.ipa >/dev/null; then
                 REUSED="true"
                 ls -lh SideStore-zh-CN.ipa
-                echo "OK: Reused verified pure SideStore-zh-CN.ipa from Run 47351148038."
+                echo "OK: Reused verified pure SideStore-zh-CN.ipa from Run 47498711641."
               else
                 rm -f SideStore-zh-CN.ipa
                 echo "Artifact reuse unavailable; falling back to building SideStore-zh-CN.ipa from source."
