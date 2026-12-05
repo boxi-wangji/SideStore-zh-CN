@@ -11,7 +11,7 @@ import UIKit
 import Minimuxer
 import MinimuxerCommon
 
-public final class AppBootManager {
+public final class AppBootManager: @unchecked Sendable {
     public static let shared = AppBootManager()
     
     private let lock = NSLock()
@@ -61,6 +61,45 @@ public final class AppBootManager {
             } else {
                 debugLog("[AppBootManager] startMinimuxer(): Minimuxer fetchUDID() based connection test FAILED but PAIRING FILE IS VALID. \(error)")
             }
+        }
+    }
+
+    public nonisolated func ensureMinimuxerInitializedIfNeeded(forceRestart: Bool = false) async {
+        _ = try? await TaskChainCoalescer.shared.coalesce(key: "ensure_minimuxer_initialized") {
+            let didImport = PairingFileManager.shared.importExternalOrLegacyPairingFileIfNeeded()
+            guard PairingFileManager.shared.hasPairingFile(),
+                  let pf = PairingFileManager.shared.fetchPairingFile() else {
+                return false
+            }
+            self.needsPairingPrompt = false
+            if !forceRestart && !didImport && (await isMinimuxerReady().isSuccess) {
+                return true
+            }
+            do {
+                try await self.startMinimuxer(pairingFile: pf)
+                if await isMinimuxerReady().isSuccess {
+                    return true
+                }
+            } catch {
+                debugLog("[AppBootManager] ensureMinimuxerInitializedIfNeeded initial startMinimuxer failed: \(error)")
+            }
+
+            do {
+                try await reinitializePairingData(pairingFile: pf)
+                if await isMinimuxerReady().isSuccess {
+                    return true
+                }
+            } catch {
+                debugLog("[AppBootManager] ensureMinimuxerInitializedIfNeeded reinitializePairingData failed: \(error)")
+            }
+
+            do {
+                try? await minimuxerStop()
+                try await self.startMinimuxer(pairingFile: pf)
+            } catch {
+                debugLog("[AppBootManager] ensureMinimuxerInitializedIfNeeded restart startMinimuxer failed: \(error)")
+            }
+            return await isMinimuxerReady().isSuccess
         }
     }
     

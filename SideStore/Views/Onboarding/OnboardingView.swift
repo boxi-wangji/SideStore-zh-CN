@@ -32,6 +32,12 @@ struct OnboardingView: View {
                     WelcomeStep(onNext: {
                         PairingFileManager.shared.importExternalOrLegacyPairingFileIfNeeded()
                         if PairingFileManager.shared.hasPairingFile() {
+                            if let pf = PairingFileManager.shared.fetchPairingFile() {
+                                AppBootManager.shared.needsPairingPrompt = false
+                                Task.detached {
+                                    try? await AppBootManager.shared.startMinimuxer(pairingFile: pf)
+                                }
+                            }
                             currentStep = 2
                         } else {
                             currentStep += 1
@@ -100,6 +106,7 @@ struct OnboardingView: View {
     private func complete() {
         UserDefaults.standard.hasCompletedOnboarding = true
         UserDefaults.standard.synchronize()
+        CertificateManager.shared.syncActiveCertificateToLiveContainerIfAvailable()
         onFinish?()
     }
 }
@@ -360,6 +367,7 @@ private struct PairingFileStep: View {
 private struct LocalDevVPNStep: View {
     let onNext: () -> Void
     @State private var isConnected = false
+    @State private var isInitializingEndpoint = false
     @State private var errorMessage: String? = nil
 
     private let vpnSchemeURL = URL(string: "localdevvpn://")!
@@ -476,22 +484,29 @@ private struct LocalDevVPNStep: View {
             Spacer()
 
             VStack(spacing: 12) {
-                SwiftUI.Button(action: onNext) {
-                    Text(NSLocalizedString("继续", comment: ""))
-                        .font(.headline)
-                        .foregroundColor(.white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 14)
-                        .background(isConnected ? Color.accentColor : Color.gray.opacity(0.4))
-                        .cornerRadius(14)
+                SwiftUI.Button(action: proceedAfterVPN) {
+                    HStack(spacing: 8) {
+                        if isInitializingEndpoint {
+                            ProgressView()
+                                .progressViewStyle(CircularProgressViewStyle(tint: .white))
+                        }
+                        Text(NSLocalizedString("继续", comment: ""))
+                    }
+                    .font(.headline)
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 14)
+                    .background((isConnected && !isInitializingEndpoint) ? Color.accentColor : Color.gray.opacity(0.4))
+                    .cornerRadius(14)
                 }
-                .disabled(!isConnected)
+                .disabled(!isConnected || isInitializingEndpoint)
 
                 SwiftUI.Button(action: onNext) {
                     Text(NSLocalizedString("稍后设置", comment: ""))
                         .font(.footnote)
                         .foregroundColor(.secondary)
                 }
+                .disabled(isInitializingEndpoint)
             }
             .frame(maxWidth: 420)
             .padding(.horizontal, 24)
@@ -512,6 +527,7 @@ private struct LocalDevVPNStep: View {
     }
 
     private func checkStatus() {
+        let wasConnected = isConnected
         let interfaces = Minimuxer.shared.network.activeInterfaces
         let hasVpnTunnel = interfaces.contains { info in
             info.name.lowercased().hasPrefix("utun") && info.ip.hasPrefix("10.7.")
@@ -520,6 +536,7 @@ private struct LocalDevVPNStep: View {
         if hasVpnTunnel {
             isConnected = true
             errorMessage = nil
+            warmUpMinimuxerIfNeeded(wasConnected: wasConnected)
             return
         }
 
@@ -527,11 +544,43 @@ private struct LocalDevVPNStep: View {
         if !targetIp.isEmpty, Minimuxer.shared.core.testDeviceConnection(ifaddr: targetIp, timeout: 200) {
             isConnected = true
             errorMessage = nil
+            warmUpMinimuxerIfNeeded(wasConnected: wasConnected)
         } else {
             isConnected = false
             if isInstalled, errorMessage == NSLocalizedString("此设备尚未安装 LocalDevVPN。", comment: "") {
                 errorMessage = nil
             }
+        }
+    }
+
+    private func warmUpMinimuxerIfNeeded(wasConnected: Bool) {
+        guard !wasConnected else { return }
+        if PairingFileManager.shared.hasPairingFile(),
+           PairingFileManager.shared.fetchPairingFile() != nil {
+            Task.detached {
+                await AppBootManager.shared.ensureMinimuxerInitializedIfNeeded()
+            }
+        }
+    }
+
+    private func proceedAfterVPN() {
+        guard !isInitializingEndpoint else { return }
+        PairingFileManager.shared.importExternalOrLegacyPairingFileIfNeeded()
+        if PairingFileManager.shared.hasPairingFile(),
+           let pf = PairingFileManager.shared.fetchPairingFile() {
+            isInitializingEndpoint = true
+            Task {
+                await AppBootManager.shared.ensureMinimuxerInitializedIfNeeded()
+                if !(await isMinimuxerReady().isSuccess) {
+                    try? await AppBootManager.shared.startMinimuxer(pairingFile: pf)
+                }
+                await MainActor.run {
+                    isInitializingEndpoint = false
+                    onNext()
+                }
+            }
+        } else {
+            onNext()
         }
     }
 
@@ -604,11 +653,21 @@ private struct AppleIDStep: View {
                         defer { isSigningIn = false }
 
                         do {
+                            PairingFileManager.shared.importExternalOrLegacyPairingFileIfNeeded()
+                            if !(await isMinimuxerReady().isSuccess),
+                               PairingFileManager.shared.hasPairingFile(),
+                               let pf = PairingFileManager.shared.fetchPairingFile() {
+                                await AppBootManager.shared.ensureMinimuxerInitializedIfNeeded()
+                                if !(await isMinimuxerReady().isSuccess) {
+                                    try? await AppBootManager.shared.startMinimuxer(pairingFile: pf)
+                                }
+                            }
                             _ = try await AuthManager.shared.signIn(
                                 presentingViewController: UIApplication.shared.topViewController(),
                                 skipResign: true,
                                 skipHowTos: true
                             )
+                            CertificateManager.shared.syncActiveCertificateToLiveContainerIfAvailable()
                             isAuthenticated = true
                             onNext()
                         } catch {

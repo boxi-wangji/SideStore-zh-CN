@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import CoreFoundation
 import SideSign
 import CodeSignKit
 
@@ -28,6 +29,8 @@ public struct ActiveSigningCertificate: Sendable {
 
 public final class CertificateManager: @unchecked Sendable {
     public static let shared = CertificateManager()
+    public static let liveContainerCertSyncDarwinNotification = "com.kdt.livecontainer.sidestoreCertSynced"
+    public static let liveContainerSyncedCertFileName = "LCSideStoreSyncedCertificate.plist"
     
     private let serialsKey = "importedCertificateSerials"
     private let metadataPrefix = "certMetadata_"
@@ -97,6 +100,7 @@ public final class CertificateManager: @unchecked Sendable {
                 saveCertificate(cert)
                 let active = ActiveSigningCertificate(certificate: cert, p12Data: p12Data, password: password)
                 self.activeCertificate = active
+                self.syncActiveCertificateToLiveContainerIfAvailable()
                 debugLog("[CertificateManager] setActiveCertificate: Successfully stored certificate (serial: \(cert.serialNumber)).")
             } catch {
                 debugLog("[CertificateManager] setActiveCertificate failed to export/encrypt certificate: \(error)")
@@ -105,6 +109,7 @@ public final class CertificateManager: @unchecked Sendable {
         } else {
             self.activeCertificate = nil
             Keychain.shared.clearCertificates()
+            self.removeLiveContainerSyncedCertificateSlot()
             debugLog("[CertificateManager] setActiveCertificate: Cleared active certificate in Keychain.")
         }
     }
@@ -114,6 +119,71 @@ public final class CertificateManager: @unchecked Sendable {
         debugLog("[CertificateManager] clearActiveCertificate: Clearing active certificate.")
         self.activeCertificate = nil
         Keychain.shared.clearCertificates()
+        self.removeLiveContainerSyncedCertificateSlot()
+    }
+
+    /// Writes active PKCS#12 certificate & password into shared App Group slot for automatic LiveContainer JIT-Less binding.
+    public func syncActiveCertificateToLiveContainerIfAvailable() {
+        let resolvedActive = self.activeCertificate ?? (try? self.loadActiveCertificate())
+        guard let active = resolvedActive else { return }
+
+        let password = active.password ?? ""
+        let now = Date()
+        var candidateGroups: [String] = []
+        if let primary = Bundle.main.altstoreAppGroup, !primary.isEmpty {
+            candidateGroups.append(primary)
+        }
+        for group in Bundle.main.appGroups where (group.contains("SideStore") || group.contains("AltStore")) && !candidateGroups.contains(group) {
+            candidateGroups.append(group)
+        }
+
+        let isEmbeddedInLC = Bundle.main.bundlePath.contains("SideStoreApp.framework")
+        for group in candidateGroups {
+            if let containerURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) {
+                let fileURL = containerURL.appendingPathComponent(Self.liveContainerSyncedCertFileName)
+                let payload: NSDictionary = [
+                    "LCCertificateData": active.p12Data,
+                    "LCCertificatePassword": password,
+                    "serialNumber": active.serialNumber,
+                    "updatedAt": now
+                ]
+                _ = payload.write(to: fileURL, atomically: true)
+            }
+            if !isEmbeddedInLC, let groupDefaults = UserDefaults(suiteName: group) {
+                groupDefaults.set(active.p12Data, forKey: "LCCertificateData")
+                groupDefaults.set(password, forKey: "LCCertificatePassword")
+                groupDefaults.set(now, forKey: "LCCertificateUpdateDate")
+            }
+        }
+
+        NotificationCenter.default.post(name: Notification.Name(Self.liveContainerCertSyncDarwinNotification), object: nil)
+        CFNotificationCenterPostNotification(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            CFNotificationName(Self.liveContainerCertSyncDarwinNotification as CFString),
+            nil,
+            nil,
+            true
+        )
+        debugLog("[CertificateManager] Synced active certificate (serial: \(active.serialNumber)) to LiveContainer shared slot")
+    }
+
+    private func removeLiveContainerSyncedCertificateSlot() {
+        var candidateGroups: [String] = []
+        if let primary = Bundle.main.altstoreAppGroup, !primary.isEmpty {
+            candidateGroups.append(primary)
+        }
+        for group in Bundle.main.appGroups where (group.contains("SideStore") || group.contains("AltStore")) && !candidateGroups.contains(group) {
+            candidateGroups.append(group)
+        }
+        let fm = FileManager.default
+        for group in candidateGroups {
+            if let containerURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) {
+                let fileURL = containerURL.appendingPathComponent(Self.liveContainerSyncedCertFileName)
+                if fm.fileExists(atPath: fileURL.path) {
+                    try? fm.removeItem(at: fileURL)
+                }
+            }
+        }
     }
     
     // MARK: - Certificate Encoding Helpers

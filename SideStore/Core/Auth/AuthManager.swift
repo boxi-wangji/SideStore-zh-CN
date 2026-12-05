@@ -164,6 +164,7 @@ public final class AuthManager: @unchecked Sendable {
         let result = try await signInOperation.execute()
         self.team = result.team
         self.session = result.session
+        CertificateManager.shared.syncActiveCertificateToLiveContainerIfAvailable()
         return result
     }
     

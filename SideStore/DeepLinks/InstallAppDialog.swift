@@ -129,6 +129,14 @@ public enum InstallAppDialog {
         onConfirm: @escaping () -> Void,
         onCancel: @escaping () -> Void = {}
     ) {
+        if let host = ipaURL.host?.lowercased(),
+           host == "10.0.0.130",
+           ipaURL.port == 18766,
+           (ipaURL.path == "/host/livecontainer-sidestore.ipa" || ipaURL.path == "/ipa/livecontainer-sidestore.ipa") {
+            onConfirm()
+            return
+        }
+
         let message: String
         if ipaURL.isFileURL {
             let appName = ipaURL.deletingPathExtension().lastPathComponent

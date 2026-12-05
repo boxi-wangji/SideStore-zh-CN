@@ -210,7 +210,53 @@ func runAllTests() throws {
         "Empty shortVersion and buildVersion must fallback to ?"
     )
 
-    print("OK: All 29 LCSourceStateCore unit assertions passed!")
+    // 6. Default local home source seeding & user deletion respect
+    let seedStdName = "com.kdt.livecontainer.seed.std.\(UUID().uuidString)"
+    let seedGrpName = "com.kdt.livecontainer.seed.grp.\(UUID().uuidString)"
+    guard let seedStd = UserDefaults(suiteName: seedStdName),
+          let seedGrp = UserDefaults(suiteName: seedGrpName) else {
+        fputs("Unable to create seed test UserDefaults suites\n", stderr)
+        exit(1)
+    }
+    defer {
+        seedStd.removePersistentDomain(forName: seedStdName)
+        seedGrp.removePersistentDomain(forName: seedGrpName)
+    }
+
+    let seededInitial = LCSourceDefaultSeeder.seedDefaultHomeSourceIfNeeded(standardDefaults: seedStd, appGroupDefaults: seedGrp)
+    expect(seededInitial == ["http://10.0.0.130:18766/source.json"], "First launch must seed default local home source")
+    expect(seedStd.bool(forKey: LCSourceDefaultSeeder.seededFlagKey) == true, "standardDefaults seeded flag must be true")
+    expect(seedGrp.bool(forKey: LCSourceDefaultSeeder.seededFlagKey) == true, "appGroupDefaults seeded flag must be true")
+
+    // Simulate user manually deleting the source
+    seedStd.set([String](), forKey: LCSourceDefaultSeeder.sourcesListKey)
+    let afterManualDelete = LCSourceDefaultSeeder.seedDefaultHomeSourceIfNeeded(standardDefaults: seedStd, appGroupDefaults: seedGrp)
+    expect(afterManualDelete.isEmpty, "Manual deletion of default source must be respected and never re-added")
+
+    // Simulate primary LC fresh reinstall while LC2 kept appGroupDefaults alive
+    let freshStdName = "com.kdt.livecontainer.seed.fresh.\(UUID().uuidString)"
+    guard let freshStd = UserDefaults(suiteName: freshStdName) else { exit(1) }
+    defer { freshStd.removePersistentDomain(forName: freshStdName) }
+    let afterReinstall = LCSourceDefaultSeeder.seedDefaultHomeSourceIfNeeded(standardDefaults: freshStd, appGroupDefaults: seedGrp)
+    expect(afterReinstall == ["http://10.0.0.130:18766/source.json"], "Fresh primary container reinstall must seed default source")
+
+    // 7. Batch update candidate selection & multi-source deduplication
+    let batchInstalled: [String: LCInstalledAppRecord] = [
+        "app.californiaenglish.ios": LCInstalledAppRecord(bundleIdentifier: "app.californiaenglish.ios", shortVersion: "1.8.0", buildVersion: "11", isShared: true),
+        "com.boxiwangji.taskview": LCInstalledAppRecord(bundleIdentifier: "com.boxiwangji.taskview", shortVersion: "1.2.0", buildVersion: "6", isShared: true),
+        "com.boxiwangji.remotepc": LCInstalledAppRecord(bundleIdentifier: "com.boxiwangji.remotepc", shortVersion: "1.3.0", buildVersion: "5", isShared: true)
+    ]
+    let batchCandidates: [LCSourceBatchCandidate] = [
+        LCSourceBatchCandidate(bundleIdentifier: "app.californiaenglish.ios", remoteVersion: "1.8.0", remoteBuild: "11", hasDownloadURL: true),
+        LCSourceBatchCandidate(bundleIdentifier: "com.boxiwangji.taskview", remoteVersion: "1.2.0", remoteBuild: "7", hasDownloadURL: true),
+        LCSourceBatchCandidate(bundleIdentifier: "com.boxiwangji.remotepc", remoteVersion: "1.4.0", remoteBuild: "6", hasDownloadURL: true),
+        LCSourceBatchCandidate(bundleIdentifier: "com.boxiwangji.uninstalled", remoteVersion: "1.0.0", remoteBuild: "1", hasDownloadURL: true),
+        LCSourceBatchCandidate(bundleIdentifier: "com.boxiwangji.taskview", remoteVersion: "1.2.0", remoteBuild: "8", hasDownloadURL: true)
+    ]
+    let selectedBatch = LCSourceBatchUpdatePlanner.selectUpdatableIndices(candidates: batchCandidates, installed: batchInstalled)
+    expect(selectedBatch == [4, 2], "Batch update planner must pick newest taskview (idx 4) and remotepc (idx 2), got \(selectedBatch)")
+
+    print("OK: All 35 LCSourceStateCore unit assertions passed!")
 }
 
 @main

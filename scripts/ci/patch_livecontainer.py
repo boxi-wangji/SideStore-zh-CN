@@ -55,6 +55,21 @@ def patch_utils_extensions(lc_root: Path) -> None:
     public static var canUseSharedApps: Bool {
         return (LCUtils.isAppGroupAltStoreLike() || LCUtils.store() == .ADP)
             && LCPath.lcGroupDocPath.standardizedFileURL != LCPath.docPath.standardizedFileURL
+    }
+
+    public static let hostSelfUpdateInstallURLString = "sidestore://install?url=http%3A%2F%2F10.0.0.130%3A18766%2Fhost%2Flivecontainer-sidestore.ipa"
+
+    @MainActor
+    public static func triggerHostSelfUpdate(delegate: LCAppModelDelegate? = nil) {
+        if UserDefaults.sideStoreExist() {
+            let model = DataManager.shared.model
+            let resolvedDelegate = delegate
+                ?? model.apps.first(where: { $0.delegate != nil })?.delegate
+                ?? model.hiddenApps.first(where: { $0.delegate != nil })?.delegate
+            LCUtils.openSideStore(delegate: resolvedDelegate, urlStr: hostSelfUpdateInstallURLString)
+        } else if let url = URL(string: hostSelfUpdateInstallURLString) {
+            UIApplication.shared.open(url)
+        }
     }"""
 
     patch_file(path, [(target, replacement)])
@@ -457,7 +472,13 @@ def patch_app_model(lc_root: Path) -> None:
 
     static func copy(fromApp: LCAppModel, toAppInfo: LCAppInfo) {"""
 
-    patch_file(path, [(target_version, replacement_version), (target, replacement)])
+    target_run_sign = """        try await signApp(force: false)"""
+    replacement_run_sign = """        if !isBuiltInSideStore {
+            _ = LCSideStoreCertAutoSync.syncIfNeeded()
+        }
+        try await signApp(force: false)"""
+
+    patch_file(path, [(target_version, replacement_version), (target, replacement), (target_run_sign, replacement_run_sign)])
 
 
 def patch_shared_model(lc_root: Path) -> None:
@@ -877,9 +898,386 @@ public enum LCSourceFeedFlexibleValue {
         return nil
     }
 }
+
+public enum LCSourceDefaultSeeder {
+    public static let seededFlagKey = "LCSeededLocalHomeSourceV1"
+    public static let sourcesListKey = "LCAltStoreSourceURLs"
+    public static let defaultHomeSourceURLString = "http://10.0.0.130:18766/source.json"
+
+    @discardableResult
+    public static func seedDefaultHomeSourceIfNeeded(
+        standardDefaults: UserDefaults = .standard,
+        appGroupDefaults: UserDefaults = .standard
+    ) -> [String] {
+        var stored = standardDefaults.array(forKey: sourcesListKey) as? [String] ?? []
+        let hasStoredArray = standardDefaults.object(forKey: sourcesListKey) != nil
+        let alreadySeeded = appGroupDefaults.bool(forKey: seededFlagKey)
+            && (standardDefaults.bool(forKey: seededFlagKey) || hasStoredArray)
+
+        guard !alreadySeeded else {
+            return stored
+        }
+
+        if let defaultURL = URL(string: defaultHomeSourceURLString) {
+            let targetCanonical = LCSourceExpansionStore.canonicalKey(for: defaultURL).lowercased()
+            let exists = stored.contains { raw in
+                guard let u = URL(string: raw) else { return false }
+                return LCSourceExpansionStore.canonicalKey(for: u).lowercased() == targetCanonical
+            }
+            if !exists {
+                stored.insert(defaultHomeSourceURLString, at: 0)
+            }
+        }
+
+        standardDefaults.set(stored, forKey: sourcesListKey)
+        standardDefaults.set(true, forKey: seededFlagKey)
+        appGroupDefaults.set(true, forKey: seededFlagKey)
+        return stored
+    }
+}
+
+public struct LCSourceBatchCandidate: Equatable {
+    public let bundleIdentifier: String
+    public let remoteVersion: String?
+    public let remoteBuild: String?
+    public let hasDownloadURL: Bool
+
+    public init(bundleIdentifier: String, remoteVersion: String?, remoteBuild: String?, hasDownloadURL: Bool) {
+        self.bundleIdentifier = bundleIdentifier
+        self.remoteVersion = remoteVersion
+        self.remoteBuild = remoteBuild
+        self.hasDownloadURL = hasDownloadURL
+    }
+}
+
+public enum LCSourceBatchUpdatePlanner {
+    public static func selectUpdatableIndices(
+        candidates: [LCSourceBatchCandidate],
+        installed: [String: LCInstalledAppRecord]
+    ) -> [Int] {
+        var chosenByBundleID: [String: (index: Int, candidate: LCSourceBatchCandidate)] = [:]
+        var orderedKeys: [String] = []
+
+        for (index, candidate) in candidates.enumerated() {
+            guard candidate.hasDownloadURL else { continue }
+            let key = LCSourceVersionComparator.normalizeBundleIdentifier(candidate.bundleIdentifier)
+            guard !key.isEmpty else { continue }
+            let state = LCSourceVersionComparator.evaluate(
+                remoteVersion: candidate.remoteVersion,
+                remoteBuild: candidate.remoteBuild,
+                installed: installed[key]
+            )
+            guard case .updateAvailable = state else { continue }
+
+            if let existing = chosenByBundleID[key] {
+                let existingVer = existing.candidate.remoteVersion ?? "0"
+                let newVer = candidate.remoteVersion ?? "0"
+                let shortCmp = LCSourceVersionComparator.compareShortVersions(newVer, existingVer)
+                let isNewer: Bool
+                if shortCmp != .orderedSame {
+                    isNewer = (shortCmp == .orderedDescending)
+                } else {
+                    let existingBuild = existing.candidate.remoteBuild ?? "0"
+                    let newBuild = candidate.remoteBuild ?? "0"
+                    isNewer = (LCSourceVersionComparator.compareBuildVersions(newBuild, existingBuild) == .orderedDescending)
+                }
+                if isNewer {
+                    chosenByBundleID[key] = (index, candidate)
+                }
+            } else {
+                chosenByBundleID[key] = (index, candidate)
+                orderedKeys.append(key)
+            }
+        }
+
+        return orderedKeys.compactMap { chosenByBundleID[$0]?.index }
+    }
+}
 '''
     path.write_text(content, encoding="utf-8")
     print(f"Wrote: {path}")
+
+
+def write_side_store_cert_auto_sync(lc_root: Path) -> None:
+    path = lc_root / "LiveContainerSwiftUI/Utilities/LCSideStoreCertAutoSync.swift"
+    content = '''//
+//  LCSideStoreCertAutoSync.swift
+//  LiveContainerSwiftUI
+//
+
+import Foundation
+import CoreFoundation
+import CryptoKit
+import Security
+
+public enum LCSideStoreCertAutoSync {
+    public static let darwinNotificationName = "com.kdt.livecontainer.sidestoreCertSynced"
+    public static let syncedPlistFileName = "LCSideStoreSyncedCertificate.plist"
+    public static let manuallyRemovedDigestKey = "LCManuallyRemovedCertSHA256"
+    public static let localDidSyncNotification = Notification.Name("LCCertificateDidAutoSyncNotification")
+
+    private static var didRegisterDarwinObserver = false
+
+    private static let darwinCallback: CFNotificationCallback = { _, _, _, _, _ in
+        DispatchQueue.main.async {
+            _ = LCSideStoreCertAutoSync.syncIfNeeded()
+        }
+    }
+
+    public static func registerDarwinObserverIfNeeded() {
+        guard !didRegisterDarwinObserver else { return }
+        didRegisterDarwinObserver = true
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            nil,
+            darwinCallback,
+            darwinNotificationName as CFString,
+            nil,
+            .deliverImmediately
+        )
+    }
+
+    private struct CandidateCertificate {
+        let data: Data
+        let password: String
+    }
+
+    private static func sha256Hex(of data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func loadCandidateFromAppGroupPlist() -> CandidateCertificate? {
+        var urls: [URL] = []
+        if let groupRoot = LCSharedUtils.appGroupPath() {
+            urls.append(groupRoot.appendingPathComponent(syncedPlistFileName))
+        }
+        let fallbackGroupRoot = LCPath.lcGroupDocPath.deletingLastPathComponent()
+        let fallbackURL = fallbackGroupRoot.appendingPathComponent(syncedPlistFileName)
+        if !urls.contains(fallbackURL) {
+            urls.append(fallbackURL)
+        }
+
+        let fm = FileManager.default
+        for fileURL in urls where fm.fileExists(atPath: fileURL.path) {
+            if let dict = NSDictionary(contentsOf: fileURL) as? [String: Any],
+               let p12Data = dict["LCCertificateData"] as? Data,
+               !p12Data.isEmpty {
+                let pwd = (dict["LCCertificatePassword"] as? String) ?? ""
+                return CandidateCertificate(data: p12Data, password: pwd)
+            }
+        }
+        return nil
+    }
+
+    private static func loadCandidateFromBuiltInSideStoreKeychain() -> CandidateCertificate? {
+        guard UserDefaults.sideStoreExist() else { return nil }
+        let certQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrAccount as String: "signingCertificate",
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecAttrService as String: "com.kdt.livecontainer",
+            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny
+        ]
+        var certItem: CFTypeRef?
+        let certStatus = SecItemCopyMatching(certQuery as CFDictionary, &certItem)
+        guard certStatus == errSecSuccess, let certData = certItem as? Data, !certData.isEmpty else {
+            return nil
+        }
+
+        let pwdQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrAccount as String: "signingCertificatePassword",
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecAttrService as String: "com.kdt.livecontainer",
+            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny
+        ]
+        var pwdItem: CFTypeRef?
+        var password = ""
+        if SecItemCopyMatching(pwdQuery as CFDictionary, &pwdItem) == errSecSuccess,
+           let pwdData = pwdItem as? Data,
+           let decoded = String(data: pwdData, encoding: .utf8) {
+            password = decoded
+        }
+        return CandidateCertificate(data: certData, password: password)
+    }
+
+    public static func applyCertificate(data: Data, password: String) {
+        LCUtils.appGroupUserDefault.set(data, forKey: "LCCertificateData")
+        LCUtils.appGroupUserDefault.set(password, forKey: "LCCertificatePassword")
+        LCUtils.appGroupUserDefault.set(NSDate.now, forKey: "LCCertificateUpdateDate")
+        LCUtils.appGroupUserDefault.removeObject(forKey: manuallyRemovedDigestKey)
+        UserDefaults.standard.set(password, forKey: "LCCertificatePassword")
+        if let appGroupID = LCSharedUtils.appGroupID(), !appGroupID.isEmpty, appGroupID != "Unknown" {
+            UserDefaults.standard.set(appGroupID, forKey: "LCAppGroupID")
+        }
+        if Thread.isMainThread {
+            NotificationCenter.default.post(name: localDidSyncNotification, object: nil)
+        } else {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: localDidSyncNotification, object: nil)
+            }
+        }
+    }
+
+    public static func recordManualCertificateRemoval(existingData: Data?) {
+        if let existingData, !existingData.isEmpty {
+            LCUtils.appGroupUserDefault.set(sha256Hex(of: existingData), forKey: manuallyRemovedDigestKey)
+        }
+    }
+
+    @discardableResult
+    public static func handleCertificateCallbackURL(_ url: URL) -> Bool {
+        guard url.host?.lowercased() == "certificate",
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return false
+        }
+        let queryItems = components.queryItems?.reduce(into: [String: String]()) { $0[$1.name.lowercased()] = $1.value } ?? [:]
+        guard let encodedCert = queryItems["cert"]?.removingPercentEncoding ?? queryItems["cert"],
+              let certData = Data(base64Encoded: encodedCert),
+              !certData.isEmpty else {
+            return false
+        }
+        let password = queryItems["password"]?.removingPercentEncoding ?? queryItems["password"] ?? ""
+        guard LCUtils.getCertTeamId(withKeyData: certData, password: password) != nil else {
+            return false
+        }
+        applyCertificate(data: certData, password: password)
+        NSLog("[LC] Imported JIT-Less certificate via callback URL")
+        return true
+    }
+
+    @discardableResult
+    public static func syncIfNeeded(ignoreManualRemovalBlock: Bool = false) -> Bool {
+        if DataManager.shared.model.multiLCStatus == 2 {
+            return false
+        }
+        let hostTeamId = LCSharedUtils.teamIdentifier()?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existingData = LCUtils.certificateData()
+        let existingPwd = LCSharedUtils.certificatePassword()
+        let currentValid: Bool = {
+            guard let existingData, !existingData.isEmpty, let existingPwd else { return false }
+            guard let certTeam = LCUtils.getCertTeamId(withKeyData: existingData, password: existingPwd) else { return false }
+            if let hostTeamId, !hostTeamId.isEmpty, hostTeamId != "Unknown" {
+                return certTeam == hostTeamId
+            }
+            return true
+        }()
+
+        var candidates: [CandidateCertificate] = []
+        if let groupCandidate = loadCandidateFromAppGroupPlist() {
+            candidates.append(groupCandidate)
+        }
+        if let keychainCandidate = loadCandidateFromBuiltInSideStoreKeychain() {
+            if !candidates.contains(where: { $0.data == keychainCandidate.data && $0.password == keychainCandidate.password }) {
+                candidates.append(keychainCandidate)
+            }
+        }
+
+        let removedDigest = ignoreManualRemovalBlock ? nil : LCUtils.appGroupUserDefault.string(forKey: manuallyRemovedDigestKey)
+
+        for candidate in candidates {
+            guard let candidateTeam = LCUtils.getCertTeamId(withKeyData: candidate.data, password: candidate.password) else {
+                continue
+            }
+            if let hostTeamId, !hostTeamId.isEmpty, hostTeamId != "Unknown", candidateTeam != hostTeamId {
+                continue
+            }
+            let candidateDigest = sha256Hex(of: candidate.data)
+            if let removedDigest, removedDigest == candidateDigest {
+                continue
+            }
+            if currentValid, let existingData, existingData == candidate.data, existingPwd == candidate.password {
+                return false
+            }
+            applyCertificate(data: candidate.data, password: candidate.password)
+            NSLog("[LC] Auto-synced JIT-Less certificate from SideStore")
+            return true
+        }
+        return false
+    }
+}
+'''
+    path.write_text(content, encoding="utf-8")
+    print(f"Wrote: {path}")
+
+
+def patch_app_entry_and_tab_view(lc_root: Path) -> None:
+    app_path = lc_root / "LiveContainerSwiftUI/App/LiveContainerSwiftUIApp.swift"
+    target_init = """    init() {
+        let fm = FileManager()"""
+    replacement_init = """    init() {
+        LCSideStoreCertAutoSync.registerDarwinObserverIfNeeded()
+        _ = LCSideStoreCertAutoSync.syncIfNeeded()
+        let fm = FileManager()"""
+    patch_file(app_path, [(target_init, replacement_init)])
+
+    tab_path = lc_root / "LiveContainerSwiftUI/Views/LCTabView.swift"
+    target_task = """        .task {
+            closeDuplicatedWindow()"""
+    replacement_task = """        .task {
+            _ = LCSideStoreCertAutoSync.syncIfNeeded()
+            closeDuplicatedWindow()"""
+
+    target_open_url = """        .onOpenURL { url in
+            dispatchURL(url: url)
+        }"""
+    replacement_open_url = """        .onChange(of: scenePhase) { newPhase in
+            if newPhase == .active {
+                _ = LCSideStoreCertAutoSync.syncIfNeeded()
+            }
+        }
+        .onOpenURL { url in
+            dispatchURL(url: url)
+        }"""
+
+    target_dispatch = """            if url.scheme?.lowercased() == "sidestore" {
+                sharedModel.selectedTab = .apps
+                break
+            }
+            
+            guard let host = url.host?.lowercased() else {
+                return
+            }
+            
+            switch host {
+            case "livecontainer-launch", "install", "open-web-page", "open-url":
+                sharedModel.selectedTab = .apps
+            case "certificate":
+                sharedModel.selectedTab = .settings"""
+    replacement_dispatch = """            if url.scheme?.lowercased() == "sidestore" {
+                if UserDefaults.sideStoreExist() {
+                    UserDefaults.standard.setValue(url.absoluteString, forKey: "launchAppUrlScheme")
+                    let delegate = sharedModel.apps.first(where: { $0.delegate != nil })?.delegate
+                        ?? sharedModel.hiddenApps.first(where: { $0.delegate != nil })?.delegate
+                    LCUtils.openSideStore(delegate: delegate, urlStr: url.absoluteString)
+                    return
+                }
+                sharedModel.selectedTab = .apps
+                break
+            }
+            
+            guard let host = url.host?.lowercased() else {
+                return
+            }
+            
+            switch host {
+            case "livecontainer-launch", "install", "open-web-page", "open-url":
+                sharedModel.selectedTab = .apps
+            case "certificate":
+                if LCSideStoreCertAutoSync.handleCertificateCallbackURL(url) {
+                    return
+                }
+                sharedModel.selectedTab = .settings"""
+    patch_file(
+        tab_path,
+        [
+            (target_task, replacement_task),
+            (target_open_url, replacement_open_url),
+            (target_dispatch, replacement_dispatch),
+        ],
+    )
 
 
 def patch_install_overwrite(lc_root: Path) -> None:
@@ -1115,9 +1513,11 @@ def patch_app_list_view(lc_root: Path) -> None:
             }"""
     replacement_appear = """            .onAppear {
                 onAppear()
+                _ = LCSideStoreCertAutoSync.syncIfNeeded()
                 reloadInstalledAppMetadataFromDisk()
             }
             .onForeground {
+                _ = LCSideStoreCertAutoSync.syncIfNeeded()
                 reloadInstalledAppMetadataFromDisk()
             }
             .onChange(of: sharedModel.apps) { apps in
@@ -1309,6 +1709,13 @@ def patch_app_list_view(lc_root: Path) -> None:
         [
             (target_appear, replacement_appear),
             (target_on_appear_fn, replacement_on_appear_fn),
+            (
+                """        // patch and sign it
+        var signError : String? = nil""",
+                """        // patch and sign it
+        _ = LCSideStoreCertAutoSync.syncIfNeeded()
+        var signError : String? = nil""",
+            ),
             (target, replacement),
             (target_guard_url, replacement_guard_url),
         ],
@@ -1658,6 +2065,33 @@ def patch_settings_view(lc_root: Path) -> None:
     replacement_storage = """    @AppStorage("LCDontSignApp", store: LCUtils.appGroupUserDefault) var dontSignApp = false
     @AppStorage(LCUtils.autoConvertToSharedAppKey, store: LCUtils.appGroupUserDefault) var autoConvertToSharedApp = true"""
 
+    target_init = """    init() {
+        _certificateDataFound = State(initialValue: LCSharedUtils.certificatePassword() != nil)
+        _store = State(initialValue: LCUtils.store())
+    }"""
+    replacement_init = """    init() {
+        _ = LCSideStoreCertAutoSync.syncIfNeeded()
+        _certificateDataFound = State(initialValue: LCUtils.certificateData() != nil && LCSharedUtils.certificatePassword() != nil)
+        _store = State(initialValue: LCUtils.store())
+    }"""
+
+    target_host_update = """                        NavigationLink {
+                            LCJITLessDiagnoseView()
+                        } label: {
+                            Text("lc.settings.jitlessDiagnose".loc)
+                        }"""
+    replacement_host_update = """                        NavigationLink {
+                            LCJITLessDiagnoseView()
+                        } label: {
+                            Text("lc.settings.jitlessDiagnose".loc)
+                        }
+
+                        Button {
+                            LCUtils.triggerHostSelfUpdate()
+                        } label: {
+                            Label("lc.sources.updateHost".loc, systemImage: "arrow.up.circle")
+                        }"""
+
     target_section = """                    } footer: {
                         Text("lc.settings.multiLCDesc".loc)
                     }
@@ -1677,11 +2111,81 @@ def patch_settings_view(lc_root: Path) -> None:
                     }
                 }"""
 
+    target_appear = """        .onAppear() {
+            if !isViewAppeared {
+                guard sharedModel.selectedTab == .settings, let link = sharedModel.deepLink else { return }
+                sharedModel.deepLink = nil
+                handleURL(url: link)
+                isViewAppeared = true
+            }
+        }"""
+    replacement_appear = """        .onAppear() {
+            _ = LCSideStoreCertAutoSync.syncIfNeeded()
+            certificateDataFound = (LCUtils.certificateData() != nil && LCSharedUtils.certificatePassword() != nil)
+            if !isViewAppeared {
+                guard sharedModel.selectedTab == .settings, let link = sharedModel.deepLink else { return }
+                sharedModel.deepLink = nil
+                handleURL(url: link)
+                isViewAppeared = true
+            }
+        }
+        .onForeground {
+            _ = LCSideStoreCertAutoSync.syncIfNeeded()
+            certificateDataFound = (LCUtils.certificateData() != nil && LCSharedUtils.certificatePassword() != nil)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: LCSideStoreCertAutoSync.localDidSyncNotification)) { _ in
+            certificateDataFound = (LCUtils.certificateData() != nil && LCSharedUtils.certificatePassword() != nil)
+        }"""
+
+    target_cert_funcs = """    func importCertificateFromSideStore() async {
+        if UserDefaults.sideStoreExist() {
+            if let ans = await certificateImportFromBuiltInSideStoreAlert.open(), ans {"""
+    replacement_cert_funcs = """    func importCertificateFromSideStore() async {
+        if UserDefaults.sideStoreExist() {
+            if LCSideStoreCertAutoSync.syncIfNeeded(ignoreManualRemovalBlock: true)
+                || (LCUtils.certificateData() != nil && LCSharedUtils.certificatePassword() != nil) {
+                certificateDataFound = true
+                return
+            }
+            if true {"""
+
+    target_cert_cb = """    func onSideStoreCertificateCallback(certificateData: Data, password: String) {
+        LCUtils.appGroupUserDefault.set(certificateData, forKey: "LCCertificateData")
+        LCUtils.appGroupUserDefault.set(password, forKey: "LCCertificatePassword")
+        LCUtils.appGroupUserDefault.set(NSDate.now, forKey: "LCCertificateUpdateDate")
+        certificateDataFound = true
+    }
+    
+    func removeCertificate() async {
+        guard let doRemove = await certificateRemoveAlert.open(), doRemove else {
+            return
+        }
+
+        LCUtils.appGroupUserDefault.set(nil, forKey: "LCCertificateData")"""
+    replacement_cert_cb = """    func onSideStoreCertificateCallback(certificateData: Data, password: String) {
+        LCSideStoreCertAutoSync.applyCertificate(data: certificateData, password: password)
+        certificateDataFound = true
+    }
+    
+    func removeCertificate() async {
+        guard let doRemove = await certificateRemoveAlert.open(), doRemove else {
+            return
+        }
+
+        LCSideStoreCertAutoSync.recordManualCertificateRemoval(existingData: LCUtils.certificateData())
+        LCUtils.appGroupUserDefault.set(nil, forKey: "LCCertificateData")
+        UserDefaults.standard.removeObject(forKey: "LCCertificatePassword")"""
+
     patch_file(
         path,
         [
             (target_storage, replacement_storage),
+            (target_init, replacement_init),
+            (target_host_update, replacement_host_update),
             (target_section, replacement_section),
+            (target_appear, replacement_appear),
+            (target_cert_funcs, replacement_cert_funcs),
+            (target_cert_cb, replacement_cert_cb),
         ],
     )
 
@@ -2147,6 +2651,36 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
     init() {
         loadStoredSources()
         refreshInstalledApps(sharedModel: DataManager.shared.model)
+        if DataManager.shared.model.multiLCStatus != 2 && !sources.isEmpty {
+            hasLoadedSources = true
+            Task {
+                await refreshAllSources()
+            }
+        }
+    }
+
+    func updatableApps() -> [AltStoreSourceApp] {
+        var flatApps: [AltStoreSourceApp] = []
+        var candidates: [LCSourceBatchCandidate] = []
+        for item in sources {
+            guard let source = item.source else { continue }
+            for app in source.apps {
+                flatApps.append(app)
+                candidates.append(
+                    LCSourceBatchCandidate(
+                        bundleIdentifier: app.bundleIdentifier,
+                        remoteVersion: app.latestVersion?.version,
+                        remoteBuild: app.latestVersion?.buildVersion,
+                        hasDownloadURL: app.latestVersion?.downloadURL != nil
+                    )
+                )
+            }
+        }
+        let selectedIndices = LCSourceBatchUpdatePlanner.selectUpdatableIndices(
+            candidates: candidates,
+            installed: installedApps
+        )
+        return selectedIndices.map { flatApps[$0] }
     }
 
     func isSourceExpanded(_ url: URL) -> Bool {
@@ -2213,13 +2747,21 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
 
     func loadSourcesIfNeeded() {
         refreshInstalledApps(sharedModel: DataManager.shared.model)
-        guard !hasLoadedSources else { return }
-        hasLoadedSources = true
-        if sources.isEmpty {
-            loadStoredSources()
+        if !hasLoadedSources {
+            hasLoadedSources = true
+            if sources.isEmpty {
+                loadStoredSources()
+            }
+            Task {
+                await refreshAllSources()
+            }
+            return
         }
-        Task {
-            await refreshAllSources()
+        let hasUnloadedSource = sources.contains { $0.source == nil && !$0.isLoading }
+        if hasUnloadedSource && !isRefreshingAll {
+            Task {
+                await refreshAllSources()
+            }
         }
     }
 
@@ -2288,6 +2830,39 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
             if let sourceIndex = sources.firstIndex(where: { $0.url == url }) {
                 sources[sourceIndex].error = error.localizedDescription
                 sources[sourceIndex].isLoading = false
+            }
+        }
+    }"""
+
+    target_load_stored = """    private func loadStoredSources() {
+        let defaults = UserDefaults.standard
+        let stored = defaults.array(forKey: defaultsKey) as? [String] ?? []
+        let urls = stored.compactMap { URL(string: $0) }
+        self.sources = urls.map { SourceItem(url: $0, isLoading: false) }
+        for index in sources.indices {
+            let url = sources[index].url
+            if let data = cachedData(for: url),
+               let cachedSource = try? AltStoreSourceLoader.decode(from: data, baseURL: url) {
+                sources[index].source = cachedSource
+            }
+        }
+    }"""
+
+    replacement_load_stored = """    private func loadStoredSources() {
+        let stored = LCSourceDefaultSeeder.seedDefaultHomeSourceIfNeeded(
+            standardDefaults: UserDefaults.standard,
+            appGroupDefaults: LCUtils.appGroupUserDefault
+        )
+        let urls = stored.compactMap { URL(string: $0) }
+        for url in urls {
+            expansionStore.ensureDefaultExpanded(for: url)
+        }
+        self.sources = urls.map { SourceItem(url: $0, isLoading: false) }
+        for index in sources.indices {
+            let url = sources[index].url
+            if let data = cachedData(for: url),
+               let cachedSource = try? AltStoreSourceLoader.decode(from: data, baseURL: url) {
+                sources[index].source = cachedSource
             }
         }
     }"""
@@ -2555,6 +3130,11 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
     @State private var installProgressVisible = false
     @State private var installProgressPercentage: Float = 0.0
     @State private var installObserver: NSKeyValueObservation?
+    @State private var isBatchUpdating = false
+    @State private var batchCurrentIndex = 0
+    @State private var batchTotalCount = 0
+    @State private var batchCurrentAppName = ""
+    @State private var batchResultMessage: String?
 
     @EnvironmentObject private var sharedModel: SharedModel
     @EnvironmentObject private var downloadHelper: DownloadHelper
@@ -2583,11 +3163,36 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
                             }
                             .buttonStyle(.borderedProminent)
                             .clipShape(Capsule())
+                            if sharedModel.multiLCStatus != 2 {
+                                Button {
+                                    LCUtils.triggerHostSelfUpdate()
+                                } label: {
+                                    Label("lc.sources.updateHost".loc, systemImage: "arrow.up.circle")
+                                        .font(.footnote.weight(.medium))
+                                }
+                            }
                         }
                         .padding()
                         .frame(maxWidth: .infinity, minHeight: 360, alignment: .center)
                     } else {
                         LazyVStack(spacing: 16) {
+                            let updatableItems = viewModel.updatableApps()
+                            if sharedModel.multiLCStatus != 2 && (isBatchUpdating || !updatableItems.isEmpty || batchResultMessage != nil) {
+                                LCSourceBatchUpdateHeaderBar(
+                                    updatableCount: updatableItems.count,
+                                    isBatchUpdating: isBatchUpdating,
+                                    currentIndex: batchCurrentIndex,
+                                    totalCount: batchTotalCount,
+                                    currentAppName: batchCurrentAppName,
+                                    resultMessage: batchResultMessage,
+                                    isBusy: sharedModel.isInstallingApp || installingBundleID != nil || isBatchUpdating,
+                                    onUpdateAll: {
+                                        Task { await performBatchUpdate(apps: updatableItems) }
+                                    }
+                                )
+                                .padding(.horizontal)
+                            }
+
                             ForEach(viewModel.sources, id: \\.id) { item in
                                 let apps = filteredApps(for: item)
                                 AltStoreSourceSectionView(
@@ -2598,6 +3203,7 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
                                     installStateProvider: { viewModel.installState(for: $0) },
                                     installingBundleID: installingBundleID,
                                     onAddSource: { isManagingSources = true },
+                                    onUpdateHost: { LCUtils.triggerHostSelfUpdate() },
                                     onRefresh: { Task { await viewModel.refreshSource(item) } },
                                     onInstall: handleAppAction(app:),
                                     onRemove: { sourcePendingRemoval = item },
@@ -2752,7 +3358,7 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
 
     replacement_actions = """    @MainActor
     private func handleAppAction(app: AltStoreSourceApp) {
-        guard installingBundleID == nil && !sharedModel.isInstallingApp else {
+        guard !isBatchUpdating && installingBundleID == nil && !sharedModel.isInstallingApp else {
             errorMessage = "lc.sources.installInProgress".loc
             return
         }
@@ -2771,12 +3377,41 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
     }
 
     @MainActor
+    private func preflightContainerNotRunning(for bundleIdentifier: String) -> String? {
+        let targetKey = LCSourceVersionComparator.normalizeBundleIdentifier(bundleIdentifier)
+        guard let existing = (sharedModel.apps + sharedModel.hiddenApps).first(where: {
+            !$0.isBuiltInSideStore && LCSourceVersionComparator.normalizeBundleIdentifier($0.appInfo.bundleIdentifier()) == targetKey
+        }) else {
+            return nil
+        }
+        if existing.isAppRunning {
+            return "lc.container.inUse".loc
+        }
+        if #available(iOS 16.0, *) {
+            for folderName in existing.ownedDataFolderNames() {
+                if MultitaskManager.isUsing(container: folderName) {
+                    return "lc.container.inUse".loc
+                }
+            }
+        }
+        for container in existing.appInfo.containers {
+            if container.storageBookMark != nil || container.folderName.isEmpty {
+                continue
+            }
+            if let runningLC = LCSharedUtils.getContainerUsingLCScheme(withFolderName: container.folderName) {
+                return String.localizedStringWithFormat("lc.appSettings.appOpenInOtherLc %@ %@".loc, runningLC, runningLC)
+            }
+        }
+        return nil
+    }
+
+    @MainActor
     private func performSourceInstall(app: AltStoreSourceApp, silentOverwrite: Bool) async {
         guard sharedModel.multiLCStatus != 2 else {
             errorMessage = "lc.appList.manageInPrimaryTip".loc
             return
         }
-        guard !sharedModel.isInstallingApp && installingBundleID == nil else {
+        guard !isBatchUpdating && !sharedModel.isInstallingApp && installingBundleID == nil else {
             errorMessage = "lc.sources.installInProgress".loc
             return
         }
@@ -2785,33 +3420,12 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
             return
         }
 
-        let targetKey = LCSourceVersionComparator.normalizeBundleIdentifier(app.bundleIdentifier)
-        if let existing = (sharedModel.apps + sharedModel.hiddenApps).first(where: {
-            !$0.isBuiltInSideStore && LCSourceVersionComparator.normalizeBundleIdentifier($0.appInfo.bundleIdentifier()) == targetKey
-        }) {
-            if existing.isAppRunning {
-                errorMessage = "lc.container.inUse".loc
-                return
-            }
-            if #available(iOS 16.0, *) {
-                for folderName in existing.ownedDataFolderNames() {
-                    if MultitaskManager.isUsing(container: folderName) {
-                        errorMessage = "lc.container.inUse".loc
-                        return
-                    }
-                }
-            }
-            for container in existing.appInfo.containers {
-                if container.storageBookMark != nil || container.folderName.isEmpty {
-                    continue
-                }
-                if let runningLC = LCSharedUtils.getContainerUsingLCScheme(withFolderName: container.folderName) {
-                    errorMessage = String.localizedStringWithFormat("lc.appSettings.appOpenInOtherLc %@ %@".loc, runningLC, runningLC)
-                    return
-                }
-            }
+        if let busyReason = preflightContainerNotRunning(for: app.bundleIdentifier) {
+            errorMessage = busyReason
+            return
         }
 
+        let targetKey = LCSourceVersionComparator.normalizeBundleIdentifier(app.bundleIdentifier)
         sharedModel.isInstallingApp = true
         installingBundleID = targetKey
         installProgressVisible = true
@@ -2834,10 +3448,12 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
             let sourceFileURL: URL
             if downloadURL.isFileURL {
                 sourceFileURL = downloadURL
+                installProgressPercentage = 0.55
             } else {
-                try await downloadHelper.download(url: downloadURL, to: tempIpaURL)
-                if downloadHelper.cancelled {
-                    return
+                try await LCSourceDirectDownloader.download(from: downloadURL, to: tempIpaURL) { dlProgress in
+                    DispatchQueue.main.async {
+                        self.installProgressPercentage = dlProgress * 0.55
+                    }
                 }
                 sourceFileURL = tempIpaURL
             }
@@ -2845,7 +3461,7 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
             let installProgress = Progress.discreteProgress(totalUnitCount: 100)
             installObserver = installProgress.observe(\\.fractionCompleted) { p, _ in
                 DispatchQueue.main.async {
-                    self.installProgressPercentage = Float(p.fractionCompleted)
+                    self.installProgressPercentage = 0.55 + Float(p.fractionCompleted) * 0.45
                 }
             }
             if let nonFatalSignWarning = try await LCSourceAppInstaller.installIpa(
@@ -2858,6 +3474,122 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
             }
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    private func performBatchUpdate(apps: [AltStoreSourceApp]) async {
+        guard sharedModel.multiLCStatus != 2 else {
+            errorMessage = "lc.appList.manageInPrimaryTip".loc
+            return
+        }
+        guard !apps.isEmpty else {
+            return
+        }
+        guard !isBatchUpdating && !sharedModel.isInstallingApp && installingBundleID == nil else {
+            errorMessage = "lc.sources.installInProgress".loc
+            return
+        }
+
+        _ = LCSideStoreCertAutoSync.syncIfNeeded()
+        isBatchUpdating = true
+        batchResultMessage = nil
+        batchTotalCount = apps.count
+        batchCurrentIndex = 0
+        batchCurrentAppName = ""
+        sharedModel.isInstallingApp = true
+        installProgressVisible = true
+        installProgressPercentage = 0.0
+
+        var succeededCount = 0
+        var failureMessages: [String] = []
+        let fm = FileManager.default
+        let total = Float(max(apps.count, 1))
+
+        for (index, app) in apps.enumerated() {
+            batchCurrentIndex = index + 1
+            batchCurrentAppName = app.name
+            let targetKey = LCSourceVersionComparator.normalizeBundleIdentifier(app.bundleIdentifier)
+            installingBundleID = targetKey
+            let baseFraction = Float(index) / total
+            installProgressPercentage = baseFraction
+
+            guard let downloadURL = app.latestVersion?.downloadURL else {
+                failureMessages.append("\\(app.name): \\("lc.sources.error.missingDownload".loc)")
+                continue
+            }
+            if let busyReason = preflightContainerNotRunning(for: app.bundleIdentifier) {
+                failureMessages.append("\\(app.name): \\(busyReason)")
+                continue
+            }
+
+            let tempIpaURL = fm.temporaryDirectory.appendingPathComponent("LCBatch-\\(UUID().uuidString).ipa")
+            do {
+                let sourceFileURL: URL
+                if downloadURL.isFileURL {
+                    sourceFileURL = downloadURL
+                    installProgressPercentage = baseFraction + (0.55 / total)
+                } else {
+                    try await LCSourceDirectDownloader.download(from: downloadURL, to: tempIpaURL) { dlProgress in
+                        DispatchQueue.main.async {
+                            self.installProgressPercentage = baseFraction + (dlProgress * 0.55) / total
+                        }
+                    }
+                    sourceFileURL = tempIpaURL
+                }
+
+                let installProgress = Progress.discreteProgress(totalUnitCount: 100)
+                installObserver = installProgress.observe(\\.fractionCompleted) { p, _ in
+                    DispatchQueue.main.async {
+                        self.installProgressPercentage = baseFraction + (0.55 + Float(p.fractionCompleted) * 0.45) / total
+                    }
+                }
+                _ = try await LCSourceAppInstaller.installIpa(
+                    at: sourceFileURL,
+                    sharedModel: sharedModel,
+                    progress: installProgress,
+                    silentOverwrite: true
+                )
+                installObserver = nil
+                try? fm.removeItem(at: tempIpaURL)
+                succeededCount += 1
+                viewModel.refreshInstalledApps(sharedModel: sharedModel)
+            } catch {
+                installObserver = nil
+                try? fm.removeItem(at: tempIpaURL)
+                failureMessages.append("\\(app.name): \\(error.localizedDescription)")
+            }
+        }
+
+        installProgressPercentage = 1.0
+        installingBundleID = nil
+        installObserver = nil
+        isBatchUpdating = false
+        sharedModel.isInstallingApp = false
+        installProgressVisible = false
+        viewModel.refreshInstalledApps(sharedModel: sharedModel)
+
+        if failureMessages.isEmpty {
+            let doneMsg = String.localizedStringWithFormat("lc.sources.batchUpdate.completed %lld".loc, Int64(succeededCount))
+            withAnimation(.easeInOut(duration: 0.2)) {
+                batchResultMessage = doneMsg
+            }
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 2_600_000_000)
+                if batchResultMessage == doneMsg {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        batchResultMessage = nil
+                    }
+                }
+            }
+        } else {
+            let partialMsg = String.localizedStringWithFormat(
+                "lc.sources.batchUpdate.partial %lld %lld".loc,
+                Int64(succeededCount),
+                Int64(failureMessages.count)
+            )
+            batchResultMessage = partialMsg
+            errorMessage = failureMessages.prefix(3).joined(separator: "\\n")
         }
     }
 
@@ -3204,7 +3936,173 @@ private struct LCSourceAppBanner: View {
     }
 }"""
 
-    replacement_section_and_banner = """private struct AltStoreSourceSectionView: View {
+    replacement_section_and_banner = """private struct LCSourceBatchUpdateHeaderBar: View {
+    let updatableCount: Int
+    let isBatchUpdating: Bool
+    let currentIndex: Int
+    let totalCount: Int
+    let currentAppName: String
+    let resultMessage: String?
+    let isBusy: Bool
+    let onUpdateAll: () -> Void
+
+    private let accentFill = Color(red: 0x00 / 255.0, green: 0xDC / 255.0, blue: 0x82 / 255.0)
+    private let accentInk = Color(red: 0x04 / 255.0, green: 0x12 / 255.0, blue: 0x0B / 255.0)
+
+    var body: some View {
+        HStack(spacing: 12) {
+            if isBatchUpdating {
+                ProgressView()
+                    .tint(accentFill)
+                Text(
+                    String.localizedStringWithFormat(
+                        "lc.sources.batchUpdate.progress %lld %lld %@".loc,
+                        Int64(currentIndex),
+                        Int64(max(totalCount, 1)),
+                        currentAppName
+                    )
+                )
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+                Spacer(minLength: 0)
+            } else if updatableCount > 0 {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundColor(accentFill)
+                Text(
+                    String.localizedStringWithFormat(
+                        "lc.sources.batchUpdate.availableCount %lld".loc,
+                        Int64(updatableCount)
+                    )
+                )
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+                Spacer(minLength: 8)
+                Button(action: onUpdateAll) {
+                    Text(
+                        String.localizedStringWithFormat(
+                            "lc.sources.batchUpdate.button %lld".loc,
+                            Int64(updatableCount)
+                        )
+                    )
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(accentInk)
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: 32)
+                }
+                .buttonStyle(BasicButtonStyle())
+                .disabled(isBusy)
+                .background(Capsule().fill(accentFill))
+                .clipShape(Capsule())
+            } else if let resultMessage {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundColor(accentFill)
+                Text(resultMessage)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 16)
+                .fill(Color(uiColor: UIColor.secondarySystemBackground))
+        )
+    }
+}
+
+private enum LCSourceDirectDownloader {
+    private final class Delegate: NSObject, URLSessionDownloadDelegate {
+        private let destinationURL: URL
+        private let onProgress: (Float) -> Void
+        private let onComplete: (Result<Void, Error>) -> Void
+        private var completed = false
+
+        init(
+            destinationURL: URL,
+            onProgress: @escaping (Float) -> Void,
+            onComplete: @escaping (Result<Void, Error>) -> Void
+        ) {
+            self.destinationURL = destinationURL
+            self.onProgress = onProgress
+            self.onComplete = onComplete
+        }
+
+        private func finish(_ result: Result<Void, Error>, session: URLSession) {
+            guard !completed else { return }
+            completed = true
+            session.finishTasksAndInvalidate()
+            onComplete(result)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            downloadTask: URLSessionDownloadTask,
+            didWriteData bytesWritten: Int64,
+            totalBytesWritten: Int64,
+            totalBytesExpectedToWrite: Int64
+        ) {
+            guard totalBytesExpectedToWrite > 0 else { return }
+            let fraction = min(max(Float(totalBytesWritten) / Float(totalBytesExpectedToWrite), 0.0), 1.0)
+            onProgress(fraction)
+        }
+
+        func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+            if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                let err = NSError(
+                    domain: "LCSourceDownload",
+                    code: http.statusCode,
+                    userInfo: [NSLocalizedDescriptionKey: "HTTP \\(http.statusCode)"]
+                )
+                finish(.failure(err), session: session)
+                return
+            }
+            do {
+                let fm = FileManager.default
+                if fm.fileExists(atPath: destinationURL.path) {
+                    try fm.removeItem(at: destinationURL)
+                }
+                try fm.moveItem(at: location, to: destinationURL)
+                onProgress(1.0)
+                finish(.success(()), session: session)
+            } catch {
+                finish(.failure(error), session: session)
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            if let error {
+                finish(.failure(error), session: session)
+            } else if !completed {
+                finish(.failure(URLError(.badServerResponse)), session: session)
+            }
+        }
+    }
+
+    static func download(from url: URL, to destinationURL: URL, onProgress: @escaping (Float) -> Void) async throws {
+        try await withUnsafeThrowingContinuation { (continuation: UnsafeContinuation<Void, Error>) in
+            let config = URLSessionConfiguration.ephemeral
+            config.requestCachePolicy = .reloadIgnoringLocalCacheData
+            config.timeoutIntervalForRequest = 60
+            config.timeoutIntervalForResource = 300
+            let delegate = Delegate(
+                destinationURL: destinationURL,
+                onProgress: onProgress,
+                onComplete: { result in
+                    continuation.resume(with: result)
+                }
+            )
+            let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60)
+            request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+            session.downloadTask(with: request).resume()
+        }
+    }
+}
+
+private struct AltStoreSourceSectionView: View {
     let item: AltStoreSourcesViewModel.SourceItem
     let filteredApps: [AltStoreSourceApp]
     let isFiltering: Bool
@@ -3212,6 +4110,7 @@ private struct LCSourceAppBanner: View {
     let installStateProvider: (AltStoreSourceApp) -> LCSourceInstallState
     let installingBundleID: String?
     let onAddSource: () -> Void
+    let onUpdateHost: () -> Void
     let onRefresh: () -> Void
     let onInstall: (AltStoreSourceApp) -> Void
     let onRemove: () -> Void
@@ -3240,6 +4139,7 @@ private struct LCSourceAppBanner: View {
                     }
                     Menu {
                         Button("lc.sources.addSource".loc, systemImage: "plus", action: onAddSource)
+                        Button("lc.sources.updateHost".loc, systemImage: "arrow.up.circle", action: onUpdateHost)
                         Divider()
                         Button("lc.sources.refresh".loc, systemImage: "arrow.clockwise", action: onRefresh)
                         Button("lc.sources.removeSource".loc, systemImage: "trash", role: .destructive, action: onRemove)
@@ -3748,6 +4648,7 @@ private enum LCSourceAppInstaller {
         }
         finalNewApp.relativeBundlePath = appRelativePath
 
+        _ = LCSideStoreCertAutoSync.syncIfNeeded()
         var signError: String? = nil
         var signSuccess = false
         let shouldSkipSign = (appToReplace?.uiDontSign ?? false) || LCUtils.appGroupUserDefault.bool(forKey: "LCDontSignApp")
@@ -3879,6 +4780,7 @@ private enum LCSourceAppInstaller {
             (target_models, replacement_models),
             (target_responses, replacement_responses),
             (target_vm, replacement_vm),
+            (target_load_stored, replacement_load_stored),
             (target_loader_net, replacement_loader_net),
             (target_loader, replacement_loader),
             (target_view, replacement_view),
@@ -4042,6 +4944,30 @@ def patch_xcstrings(lc_root: Path) -> None:
             "Another installation or update is currently in progress",
             "当前已有安装或更新任务正在进行，请稍候",
         ),
+        "lc.sources.updateHost": (
+            "Update LiveContainer Host",
+            "更新 LiveContainer 宿主",
+        ),
+        "lc.sources.batchUpdate.availableCount %lld": (
+            "%lld update(s) available",
+            "发现 %lld 款应用可更新",
+        ),
+        "lc.sources.batchUpdate.button %lld": (
+            "Update All (%lld)",
+            "一键更新 (%lld)",
+        ),
+        "lc.sources.batchUpdate.progress %lld %lld %@": (
+            "Updating %lld/%lld: %@",
+            "正在更新 %lld/%lld：%@",
+        ),
+        "lc.sources.batchUpdate.completed %lld": (
+            "Updated %lld app(s)",
+            "已完成 %lld 款应用更新",
+        ),
+        "lc.sources.batchUpdate.partial %lld %lld": (
+            "Updated %lld app(s), %lld failed",
+            "已更新 %lld 款，%lld 款失败",
+        ),
     }
 
     for key, (en_val, zh_val) in new_entries.items():
@@ -4086,6 +5012,8 @@ def main() -> int:
     patch_utils_extensions(lc_root)
     patch_shared_model(lc_root)
     write_source_state_core(lc_root)
+    write_side_store_cert_auto_sync(lc_root)
+    patch_app_entry_and_tab_view(lc_root)
     patch_app_info(lc_root)
     patch_app_model(lc_root)
     patch_install_overwrite(lc_root)

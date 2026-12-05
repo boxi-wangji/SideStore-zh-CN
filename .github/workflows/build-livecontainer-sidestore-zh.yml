@@ -539,6 +539,14 @@ jobs:
                   b"lc.sources.reinstall.confirm",
                   b"reloadBundleMetadata",
                   b"[LC] Source overwrite upgrade",
+                  b"LCSeededLocalHomeSourceV1",
+                  b"http://10.0.0.130:18766/source.json",
+                  b"sidestore://install?url=http%3A%2F%2F10.0.0.130%3A18766%2Fhost%2Flivecontainer-sidestore.ipa",
+                  b"LCSideStoreSyncedCertificate.plist",
+                  b"com.kdt.livecontainer.sidestoreCertSynced",
+                  b"lc.sources.updateHost",
+                  b"lc.sources.batchUpdate.button %lld",
+                  b"lc.sources.batchUpdate.progress %lld %lld %@",
               ):
                   assert marker in lc_ui_bin, f"Missing expected marker in LiveContainerSwiftUI binary: {marker!r}"
               assert b"lc.sources.refreshAll" not in lc_ui_bin, "Top-left refresh button string lc.sources.refreshAll must be removed from LiveContainerSwiftUI!"
@@ -559,6 +567,9 @@ jobs:
                   b"PreinstalledPairing",
                   b"SideStoreNewsLocalizer",
                   b"falling back to .rppairing protocol",
+                  b"LCSideStoreSyncedCertificate.plist",
+                  b"com.kdt.livecontainer.sidestoreCertSynced",
+                  b"ensure_minimuxer_initialized",
               ):
                   assert marker in ss_bin, f"Missing expected marker in SideStore binary: {marker!r}"
               print("OK: SideStoreApp.framework Info.plist, LCAppInfo.plist, and v3 + .rppairing markers verified:", ss_info.get("CFBundleShortVersionString"))
@@ -593,6 +604,9 @@ jobs:
               assert zh_s.get("lc.sources.action.update") == "更新"
               assert zh_s.get("lc.sources.status.installed") == "已安装"
               assert zh_s.get("lc.sources.reinstall.confirm") == "重新安装"
+              assert zh_s.get("lc.sources.updateHost") == "更新 LiveContainer 宿主"
+              assert zh_s.get("lc.sources.batchUpdate.button %lld") == "一键更新 (%lld)"
+              assert zh_s.get("lc.sources.batchUpdate.progress %lld %lld %@") == "正在更新 %lld/%lld：%@"
               trailing_period_keys = [
                   k for k, v in zh_s.items()
                   if isinstance(v, str) and v.endswith("。")
