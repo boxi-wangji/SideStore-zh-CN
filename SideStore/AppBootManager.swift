@@ -72,8 +72,10 @@ public final class AppBootManager: @unchecked Sendable {
                 return false
             }
             self.needsPairingPrompt = false
-            if !forceRestart && !didImport && (await isMinimuxerReady().isSuccess) {
-                return true
+            if !forceRestart && !didImport {
+                if (await isMinimuxerReady()).isSuccess {
+                    return true
+                }
             }
             do {
                 try await self.startMinimuxer(pairingFile: pf)
