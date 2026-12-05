@@ -3170,13 +3170,13 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
                 }
             }"""
 
-    replacement_view = """fileprivate enum LCSourceBatchActionMode: Equatable {
+    replacement_view = """enum LCSourceBatchActionMode: Equatable {
     case installAll
     case updateAll
 }
 
 struct LCSourcesView: View {
-    typealias BatchActionMode = LCSourceBatchActionMode
+    private typealias BatchActionMode = LCSourceBatchActionMode
 
     @StateObject private var viewModel = AltStoreSourcesViewModel()
     @State private var errorMessage: String?
